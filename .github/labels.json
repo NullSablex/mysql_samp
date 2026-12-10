@@ -1,0 +1,291 @@
+{
+  "$comment": "Read by .github/labeler.py; a push here syncs the labels.",
+  "labels": [
+    {
+      "name": "bug",
+      "color": "d73a4a",
+      "description": "Something does not work as documented",
+      "aliases": [
+        "fix"
+      ]
+    },
+    {
+      "name": "enhancement",
+      "color": "a2eeef",
+      "description": "New feature or improvement",
+      "aliases": [
+        "feat"
+      ]
+    },
+    {
+      "name": "documentation",
+      "color": "0075ca",
+      "description": "Documentation",
+      "aliases": [
+        "docs"
+      ]
+    },
+    {
+      "name": "dependencies",
+      "color": "0366d6",
+      "description": "Dependency or toolchain update",
+      "aliases": [
+        "deps"
+      ]
+    },
+    {
+      "name": "security",
+      "color": "b60205",
+      "description": "Security advisory or fix"
+    },
+    {
+      "name": "breaking",
+      "color": "d93f0b",
+      "description": "Breaking change",
+      "aliases": [
+        "major"
+      ]
+    },
+    {
+      "name": "ci",
+      "color": "1d76db",
+      "description": "CI, workflows and repository automation"
+    },
+    {
+      "name": "build",
+      "color": "c5def5",
+      "description": "Build, packaging and release scripts"
+    },
+    {
+      "name": "refactor",
+      "color": "fbca04",
+      "description": "Refactor without behavior change"
+    },
+    {
+      "name": "performance",
+      "color": "f9d0c4",
+      "description": "Performance",
+      "aliases": [
+        "perf"
+      ]
+    },
+    {
+      "name": "tests",
+      "color": "bfd4f2",
+      "description": "Tests",
+      "aliases": [
+        "test"
+      ]
+    },
+    {
+      "name": "chore",
+      "color": "fef2c0",
+      "description": "Internal maintenance"
+    },
+    {
+      "name": "triage",
+      "color": "ededed",
+      "description": "Waiting for a maintainer to look at it"
+    },
+    {
+      "name": "area: connection",
+      "color": "5319e7",
+      "description": "Area: Connection and options"
+    },
+    {
+      "name": "area: query",
+      "color": "5319e7",
+      "description": "Area: Queries and transactions"
+    },
+    {
+      "name": "area: orm",
+      "color": "5319e7",
+      "description": "Area: ORM"
+    },
+    {
+      "name": "area: cache",
+      "color": "5319e7",
+      "description": "Area: Result cache"
+    },
+    {
+      "name": "area: password",
+      "color": "5319e7",
+      "description": "Area: Password hashing"
+    },
+    {
+      "name": "area: pawn api",
+      "color": "5319e7",
+      "description": "Area: Pawn API (include, natives)"
+    },
+    {
+      "name": "area: benchmark",
+      "color": "5319e7",
+      "description": "Area: Benchmarks"
+    }
+  ],
+  "types": {
+    "feat": "enhancement",
+    "fix": "bug",
+    "docs": "documentation",
+    "ci": "ci",
+    "build": "build",
+    "refactor": "refactor",
+    "perf": "performance",
+    "test": "tests",
+    "chore": "chore",
+    "style": "chore",
+    "revert": "chore"
+  },
+  "rules": [
+    {
+      "labels": [
+        "security",
+        "dependencies"
+      ],
+      "title": [
+        "^(RUSTSEC|GHSA|CVE)-"
+      ]
+    },
+    {
+      "labels": [
+        "documentation"
+      ],
+      "paths": [
+        "^docs/",
+        "\\.md$",
+        "^zensical\\.toml$",
+        "^requirements-docs\\.txt$"
+      ]
+    },
+    {
+      "labels": [
+        "ci"
+      ],
+      "paths": [
+        "^\\.github/"
+      ]
+    },
+    {
+      "labels": [
+        "dependencies"
+      ],
+      "paths": [
+        "(^|/)Cargo\\.lock$",
+        "(^|/)package-lock\\.json$",
+        "^requirements-docs\\.txt$",
+        "^rust-toolchain\\.toml$"
+      ]
+    },
+    {
+      "labels": [
+        "tests"
+      ],
+      "paths": [
+        "(^|/)tests?/",
+        "(^|/)tests?\\.rs$",
+        "\\.test\\.ts$"
+      ]
+    }
+  ],
+  "area_question": [
+    "Area"
+  ],
+  "areas": [
+    {
+      "label": "area: connection",
+      "options": [
+        "Connection and options"
+      ],
+      "paths": [
+        "^src/(connection|options|config|limits)\\.rs$"
+      ],
+      "keywords": [
+        "connect",
+        "\\btls\\b",
+        "\\bssl\\b",
+        "\\bpool"
+      ]
+    },
+    {
+      "label": "area: query",
+      "options": [
+        "Queries and transactions"
+      ],
+      "paths": [
+        "^src/(query|sql|stmt|transaction|callback)\\.rs$"
+      ],
+      "keywords": [
+        "\\bquer",
+        "statement",
+        "transaction",
+        "callback"
+      ]
+    },
+    {
+      "label": "area: orm",
+      "options": [
+        "ORM"
+      ],
+      "paths": [
+        "^src/orm\\.rs$"
+      ],
+      "keywords": [
+        "\\borm\\b"
+      ]
+    },
+    {
+      "label": "area: cache",
+      "options": [
+        "Result cache"
+      ],
+      "paths": [
+        "^src/cache\\.rs$"
+      ],
+      "keywords": [
+        "\\bcache"
+      ]
+    },
+    {
+      "label": "area: password",
+      "options": [
+        "Password hashing"
+      ],
+      "paths": [
+        "^src/password\\.rs$"
+      ],
+      "keywords": [
+        "password",
+        "bcrypt",
+        "argon"
+      ]
+    },
+    {
+      "label": "area: pawn api",
+      "options": [
+        "Pawn API (include, natives)"
+      ],
+      "paths": [
+        "^include/",
+        "^src/natives",
+        "^examples/"
+      ],
+      "keywords": [
+        "\\.inc\\b",
+        "\\bnatives?\\b",
+        "\\binclude\\b"
+      ]
+    },
+    {
+      "label": "area: benchmark",
+      "options": [
+        "Benchmarks"
+      ],
+      "paths": [
+        "^benchmark/"
+      ],
+      "keywords": [
+        "benchmark"
+      ]
+    }
+  ]
+}

@@ -70,3 +70,20 @@ body:
       render: text
     validations:
       required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the plugin it is about.
+      options:
+        - "Connection and options"
+        - "Queries and transactions"
+        - "ORM"
+        - "Result cache"
+        - "Password hashing"
+        - "Pawn API (include, natives)"
+        - "Benchmarks"
+        - "Not sure / general"
+    validations:
+      required: false

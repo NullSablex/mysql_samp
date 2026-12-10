@@ -1,0 +1,45 @@
+name: Labels
+
+# Labels issues and pull requests from .github/labels.json: the type from the
+# Conventional Commits title, the area from the files a pull request touches or
+# the area picked in the issue form, plus security, dependencies, docs, CI and
+# tests. A push to labels.json syncs the label list; a manual run also labels
+# everything open. pull_request_target runs with the base branch's script and
+# never checks out pull request code.
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [master]
+    paths: [.github/labels.json]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: labels-${{ github.event.issue.number || github.event.pull_request.number || github.ref }}
+
+jobs:
+  label:
+    name: Label
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Apply labels
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ github.event_name == 'issues' && 'issue' || github.event_name == 'pull_request_target' && 'pr' || github.event_name == 'push' && 'sync' || 'backfill' }}
+          ACTION: ${{ github.event.action }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: python3 -I .github/labeler.py "$MODE" $NUMBER
