@@ -19,6 +19,8 @@ Outside a callback (and without `cache_set_active`), the cache natives return th
 | `cache_get_*` writing to `dest` | `false`, `dest` untouched |
 | `cache_is_value_*_null` | `true` (treat absence as NULL) |
 
+A `dest` buffer that is too small is not an error: the value is cut to fit (on a UTF-8 character boundary) and the native returns `true`. The same holds for `mysql_error`, `mysql_status`, `mysql_get_charset`, `mysql_tls_cipher` and `cache_get_query_string`; `mysql_format` also truncates, returning the length it wrote and logging a warning. The exception is `mysql_escape_string`, which refuses instead (see [mysql_escape_string](queries.md#mysql_escape_string)).
+
 ## Reading rows
 
 ### Dimensions

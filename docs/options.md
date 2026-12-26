@@ -40,7 +40,7 @@ The same handle can be reused across multiple `mysql_connect` calls.
 | `MYSQL_OPT_SSL_KEY` | string | empty | Client private key for mutual TLS. Requires `MYSQL_OPT_SSL_CERT`. |
 | `MYSQL_OPT_SSL_VERIFY_CERT` | int (bool) | `1` (on) | Verifies the server certificate and hostname. Disabling it is dangerous. |
 | `MYSQL_OPT_POOL_SIZE` | int | driver default (100) | Maximum connections the pool may open. Must be ≥ 1. |
-| `MYSQL_OPT_CONNECT_TIMEOUT` | int (seconds) | none | TCP connect timeout. Must fit in `u32`. |
+| `MYSQL_OPT_CONNECT_TIMEOUT` | int (seconds) | `10` | TCP connect timeout. Must fit in `u32`. |
 | `MYSQL_OPT_AUTO_RECONNECT` | int (bool) | `1` (on) | Retry a query once when the server drops the connection (see [MYSQL_OPT_AUTO_RECONNECT](#mysql_opt_auto_reconnect)). |
 
 ### MYSQL_OPT_PORT
@@ -53,7 +53,7 @@ Ignored when the host is a Unix socket (path starts with `/`).
 
 ### MYSQL_OPT_CONNECT_TIMEOUT
 
-Time in seconds the plugin will wait for the initial TCP connection. Without this option the plugin waits indefinitely (the default of the `mysql` crate).
+Time in seconds the plugin will wait for the initial TCP connection. Without this option it waits 10 seconds. `mysql_connect` runs on the server thread, so this is also how long the server can freeze when the database host does not answer — left to the operating system, that measured 134 seconds.
 
 ```pawn
 mysql_options_set_int(opts, MYSQL_OPT_CONNECT_TIMEOUT, 10);

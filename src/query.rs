@@ -1,547 +1,347 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+//! Threaded query execution.
+//!
+//! Two kinds of submission, each on a [`samp::worker::Pool`]:
+//!
+//! - **Ordered** (`mysql_query`, `mysql_stmt_execute`, `mysql_query_file`,
+//!   transactions, the ORM): each connection has a pool of its own with one
+//!   thread, so its statements run one after the other in submission order
+//!   and their callbacks follow the same order. A `CREATE TABLE` followed by
+//!   an `INSERT` into it works, as it does with R41's `mysql_tquery`.
+//! - **Parallel** (`mysql_pquery`, `mysql_stmt_pexecute`): one shared pool,
+//!   statements run side by side and callbacks fire as each one finishes.
+//!
+//! A finished statement comes back to the main thread through the pool, which
+//! pushes its cache, calls the callback in the script that queued it, and pops
+//! the cache once the callback returns.
 
-use mysql::Pool;
+use mysql::Pool as DbPool;
+use samp::callback::Callback;
+use std::time::Duration;
+
+use samp::throttle::Throttle;
+use samp::worker::{Lanes, Pool, SubmitError};
 
 use crate::cache::CacheEntry;
 use crate::connection::{
-    QueryError, attempt_prepared, attempt_query, attempt_script, attempt_transaction,
+    QueryError, Wait, attempt_prepared, attempt_query, attempt_script, attempt_transaction,
 };
+use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
 use crate::plugin::MysqlPlugin;
+use crate::transaction::TxStep;
 
-/// Parameter type for callback invocation.
-#[derive(Debug, Clone)]
-pub enum CallbackParam {
-    Int(i32),
-    Float(f32),
-    String(String),
-}
-
-/// Information needed to invoke a Pawn callback after query completion.
-#[derive(Debug, Clone)]
-pub struct CallbackInfo {
-    pub name: String,
-    pub format: String,
-    pub params: Vec<CallbackParam>,
-}
-
-/// Result of a completed query (received from worker thread).
-pub struct QueryResult {
-    pub cache: CacheEntry,
-    pub callback: Option<CallbackInfo>,
-    pub conn_id: i32,
-    pub error: Option<QueryError>,
-    pub ordered: bool,
-    pub sequence: u64,
-}
-
-/// Sequence threshold used to mark parallel-query results inside the same
-/// `pending_ordered` map. Ordered queries use sequences starting at 0 and
-/// growing by one; parallel results are stored at `u64::MAX` and counting
-/// downward, so anything `>= PARALLEL_KEY_THRESHOLD` is a parallel entry.
-/// Stack given to a query worker.
-///
-/// The default is 8 MiB per thread, and the server is a 32-bit process: at a
-/// few hundred live workers the address space is gone, an allocation fails and
-/// the process aborts. Measured on a 2000-query burst, the server died with
-/// "memory allocation of 4194304 bytes failed" well before the thread limit
-/// itself was the problem.
+/// Stack given to a query thread.
 ///
 /// A worker opens a connection, runs one statement and builds a cache - it
-/// does not recurse - so 256 KiB is already generous, and it moves the ceiling
-/// from a few hundred workers to thousands.
-const WORKER_STACK_BYTES: usize = 256 * 1024;
+/// does not recurse - so 256 KiB is generous. The server is a 32-bit process
+/// where every reserved stack eats address space; the default 8 MiB per
+/// thread was what killed it under a burst when every query had a thread.
+pub const WORKER_STACK_BYTES: usize = 256 * 1024;
 
-const PARALLEL_KEY_THRESHOLD: u64 = u64::MAX / 2;
+/// Statements a connection holds waiting for its thread. Beyond this the
+/// submission is refused - the native returns `false` and `OnQueryError`
+/// fires - instead of the queue growing without bound.
+pub const ORDERED_QUEUE_LIMIT: usize = 16_384;
 
-/// Manages threaded query execution and result collection.
+/// Threads running parallel queries, shared by every connection. Queries are
+/// I/O-bound, so this is a ceiling on concurrent statements rather than on
+/// CPU; the driver's connection pool (`MYSQL_OPT_POOL_SIZE`) still bounds what
+/// one connection opens.
+const PARALLEL_THREADS: usize = 32;
+const PARALLEL_QUEUE_LIMIT: usize = 16_384;
+
+/// One unit of work for a query thread.
+pub enum Job {
+    Query {
+        sql: String,
+        auto_reconnect: bool,
+    },
+    Prepared {
+        sql: String,
+        params: Vec<mysql::Value>,
+        auto_reconnect: bool,
+    },
+    Script(Vec<String>),
+    Transaction(Vec<TxStep>),
+}
+
+impl Job {
+    fn run(self, pool: &DbPool) -> (String, Result<CacheEntry, QueryError>) {
+        match self {
+            Self::Query {
+                sql,
+                auto_reconnect,
+            } => {
+                let result = attempt_query(pool, &sql, auto_reconnect, Wait::Worker);
+                (sql, result)
+            }
+            Self::Prepared {
+                sql,
+                params,
+                auto_reconnect,
+            } => {
+                let result = attempt_prepared(pool, &sql, params, auto_reconnect);
+                (sql, result)
+            }
+            Self::Script(statements) => {
+                let result = attempt_script(pool, &statements, Wait::Worker);
+                (statements.into_iter().next().unwrap_or_default(), result)
+            }
+            Self::Transaction(steps) => (
+                String::from("TRANSACTION"),
+                attempt_transaction(pool, &steps),
+            ),
+        }
+    }
+
+    /// What `OnQueryError` reports as the query when the job never ran.
+    fn label(&self) -> String {
+        match self {
+            Self::Query { sql, .. } | Self::Prepared { sql, .. } => sql.clone(),
+            Self::Script(statements) => statements.first().cloned().unwrap_or_default(),
+            Self::Transaction(_) => String::from("TRANSACTION"),
+        }
+    }
+}
+
+/// Threads serving the ordered lanes. Each connection runs one statement at
+/// a time whatever this is; it bounds how many connections make progress at
+/// once without a thread per connection.
+const ORDERED_THREADS: usize = 8;
+
+/// Where a statement runs.
+pub enum Worker {
+    /// As soon as a parallel thread is free.
+    Parallel(Pool),
+    /// After every earlier statement of the connection.
+    Ordered(Lanes<i32>, i32),
+}
+
+impl Worker {
+    fn submit<R, W, F>(&self, work: W, reply: F) -> Result<(), SubmitError>
+    where
+        R: Send + 'static,
+        W: FnOnce() -> R + Send + 'static,
+        F: FnOnce(R) + Send + 'static,
+    {
+        match self {
+            Self::Parallel(pool) => pool.submit(work, reply),
+            Self::Ordered(lanes, conn_id) => lanes.submit(*conn_id, work, reply),
+        }
+    }
+}
+
+/// The query threads: one serial lane per connection for ordered statements,
+/// one pool for parallel ones.
 pub struct QueryManager {
-    next_sequence: u64,
-    pending_ordered: BTreeMap<u64, QueryResult>,
-    next_dispatch: u64,
-    in_flight: Arc<AtomicU64>,
+    ordered: Option<Lanes<i32>>,
+    parallel: Option<Pool>,
 }
 
 impl QueryManager {
     pub fn new() -> Self {
-        Self {
-            next_sequence: 0,
-            pending_ordered: BTreeMap::new(),
-            next_dispatch: 0,
-            in_flight: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Returns the number of queries currently in-flight (submitted but not yet dispatched).
-    pub fn pending_count(&self) -> u64 {
-        self.in_flight.load(Ordering::Relaxed)
-            + u64::try_from(self.pending_ordered.len()).unwrap_or(u64::MAX)
-    }
-
-    /// Submits an ordered query (FIFO — callbacks dispatched in submission order).
-    pub fn submit_query(
-        &mut self,
-        pool: Pool,
-        query: String,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-        auto_reconnect: bool,
-    ) -> bool {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = query.clone();
-        self.spawn_worker(sequence, true, conn_id, failure_text, move || {
-            let result = match attempt_query(&pool, &query, auto_reconnect) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: true,
-                    sequence,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(query),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: true,
-                    sequence,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Submits a prepared statement. Ordered like [`Self::submit_query`] — the
-    /// values are bound server-side rather than pasted into the SQL text.
-    pub fn submit_prepared(
-        &mut self,
-        pool: Pool,
-        query: String,
-        params: Vec<mysql::Value>,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-        auto_reconnect: bool,
-    ) -> bool {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = query.clone();
-        self.spawn_worker(sequence, true, conn_id, failure_text, move || {
-            let result = match attempt_prepared(&pool, &query, params, auto_reconnect) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: true,
-                    sequence,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(query),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: true,
-                    sequence,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Parallel counterpart of [`Self::submit_prepared`] — no ordering
-    /// guarantee, dispatched as soon as it completes.
-    pub fn submit_pprepared(
-        &mut self,
-        pool: Pool,
-        query: String,
-        params: Vec<mysql::Value>,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-        auto_reconnect: bool,
-    ) -> bool {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = query.clone();
-        self.spawn_worker(0, false, conn_id, failure_text, move || {
-            let result = match attempt_prepared(&pool, &query, params, auto_reconnect) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: false,
-                    sequence: 0,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(query),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: false,
-                    sequence: 0,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Submits a script (several statements from a file), ordered.
-    pub fn submit_script(
-        &mut self,
-        pool: Pool,
-        statements: Vec<String>,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-    ) -> bool {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = statements.first().cloned().unwrap_or_default();
-        self.spawn_worker(sequence, true, conn_id, failure_text, move || {
-            let result = match attempt_script(&pool, &statements) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: true,
-                    sequence,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(String::new()),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: true,
-                    sequence,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Submits a transaction batch. Ordered, and never auto-reconnects — see
-    /// [`attempt_transaction`].
-    pub fn submit_transaction(
-        &mut self,
-        pool: Pool,
-        steps: Vec<crate::transaction::TxStep>,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-    ) -> bool {
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = "transaction".to_string();
-        self.spawn_worker(sequence, true, conn_id, failure_text, move || {
-            let result = match attempt_transaction(&pool, &steps) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: true,
-                    sequence,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(String::from("TRANSACTION")),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: true,
-                    sequence,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Submits a parallel query (no order guarantee — dispatched as soon as complete).
-    pub fn submit_pquery(
-        &mut self,
-        pool: Pool,
-        query: String,
-        callback: Option<CallbackInfo>,
-        conn_id: i32,
-        auto_reconnect: bool,
-    ) -> bool {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let in_flight = self.in_flight.clone();
-
-        let failure_text = query.clone();
-        self.spawn_worker(0, false, conn_id, failure_text, move || {
-            let result = match attempt_query(&pool, &query, auto_reconnect) {
-                Ok(cache) => QueryResult {
-                    cache,
-                    callback,
-                    conn_id,
-                    error: None,
-                    ordered: false,
-                    sequence: 0,
-                },
-                Err(e) => QueryResult {
-                    cache: CacheEntry::empty(query),
-                    callback,
-                    conn_id,
-                    error: Some(e),
-                    ordered: false,
-                    sequence: 0,
-                },
-            };
-            // Hand the result to the main thread. The SDK drains this queue
-            // right before `on_tick`, so the dispatch there sees it in the
-            // same tick - no latency added by going through the queue.
-            samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                plugin.queries.accept(result);
-            });
-            in_flight.fetch_sub(1, Ordering::Relaxed);
-        })
-    }
-
-    /// Collects completed results and returns them in correct dispatch order.
-    /// Ordered queries are buffered and dispatched in FIFO sequence.
-    /// Parallel queries are dispatched immediately.
-    /// Starts a worker, or fails the submission cleanly.
-    ///
-    /// `thread::spawn` panics when the OS refuses a new thread, and under a
-    /// burst it does: measured with 2000 queries submitted in one tick, the
-    /// process ran out of threads partway through. The panic was caught by the
-    /// native wrapper, but the submission vanished with its sequence number -
-    /// and an ordered sequence that never arrives stalls every callback queued
-    /// behind it, permanently.
-    ///
-    /// So the failure is turned into an ordinary failed result instead: the
-    /// sequence is accounted for, `OnQueryError` fires, and the script gets
-    /// `false` from the native.
-    fn spawn_worker(
-        &mut self,
-        sequence: u64,
-        ordered: bool,
-        conn_id: i32,
-        query_text: String,
-        job: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        match thread::Builder::new()
+        let parallel = Pool::builder("mysql-parallel")
+            .threads(PARALLEL_THREADS)
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(job)
-        {
-            Ok(_) => true,
+            .queue_limit(PARALLEL_QUEUE_LIMIT)
+            .build();
+        let parallel = match parallel {
+            Ok(pool) => Some(pool),
             Err(e) => {
-                self.in_flight.fetch_sub(1, Ordering::Relaxed);
-                let detail = format!("could not start a worker thread: {e}");
                 Logger::error_detail(
-                    "Query not started: the process is out of threads. \
+                    "Parallel queries are unavailable: the process is out of threads. \
                      See logs/mysql.log for details.",
-                    &detail,
+                    &format!("could not start the parallel query pool: {e}"),
                 );
-                self.accept(QueryResult {
-                    cache: CacheEntry::empty(query_text),
-                    callback: None,
-                    conn_id,
-                    error: Some(QueryError {
-                        code: 0,
-                        message: detail,
-                    }),
-                    ordered,
-                    sequence,
-                });
-                false
+                None
             }
+        };
+        let ordered = Pool::builder("mysql-ordered")
+            .threads(ORDERED_THREADS)
+            .stack_size(WORKER_STACK_BYTES)
+            .build();
+        let ordered = match ordered {
+            Ok(pool) => Some(Lanes::with_lane_limit(pool, ORDERED_QUEUE_LIMIT)),
+            Err(e) => {
+                Logger::error_detail(
+                    "Queries are unavailable: the process is out of threads. \
+                     See logs/mysql.log for details.",
+                    &format!("could not start the ordered query pool: {e}"),
+                );
+                None
+            }
+        };
+        Self { ordered, parallel }
+    }
+
+    /// Statements accepted and not yet delivered, ordered and parallel.
+    pub fn pending(&self) -> usize {
+        self.ordered.as_ref().map_or(0, Lanes::pending_total)
+            + self.parallel.as_ref().map_or(0, Pool::pending)
+    }
+
+    /// Stops `conn_id`'s lane taking statements; the queued ones still run.
+    pub fn close_connection(&self, conn_id: i32) {
+        if let Some(lanes) = &self.ordered {
+            lanes.close(&conn_id);
         }
     }
 
-    /// Takes a finished query from a worker thread.
-    ///
-    /// Called on the main thread, from the job the worker posted, so it only
-    /// buffers: dispatching is `poll_results`, which runs in `on_tick` where
-    /// invoking a Pawn callback is legal.
-    pub fn accept(&mut self, result: QueryResult) {
-        if result.ordered {
-            self.pending_ordered.insert(result.sequence, result);
-        } else {
-            // Parallel results take a high key so they are dispatched after
-            // the ordered ones waiting in the same tick.
-            let key = u64::MAX - u64::try_from(self.pending_ordered.len()).unwrap_or(u64::MAX);
-            self.pending_ordered.insert(key, result);
-        }
+    fn ordered(&self, conn_id: i32) -> Option<Worker> {
+        self.ordered
+            .clone()
+            .map(|lanes| Worker::Ordered(lanes, conn_id))
     }
 
-    pub fn poll_results(&mut self) -> Vec<QueryResult> {
-        let mut ready = Vec::new();
-
-        // Dispatch ordered results in sequence
-        while let Some(entry) = self.pending_ordered.remove(&self.next_dispatch) {
-            self.next_dispatch += 1;
-            ready.push(entry);
-        }
-
-        // Dispatch any parallel results (high sequence keys)
-        let parallel_keys: Vec<u64> = self
-            .pending_ordered
-            .keys()
-            .filter(|k| **k >= PARALLEL_KEY_THRESHOLD)
-            .copied()
-            .collect();
-
-        for key in parallel_keys {
-            if let Some(result) = self.pending_ordered.remove(&key) {
-                ready.push(result);
-            }
-        }
-
-        ready
+    fn parallel(&self) -> Option<Worker> {
+        self.parallel.clone().map(Worker::Parallel)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty_result(sequence: u64, ordered: bool) -> QueryResult {
-        QueryResult {
-            cache: CacheEntry::empty(format!("query_{}", sequence)),
-            callback: None,
-            conn_id: 1,
-            error: None,
-            ordered,
-            sequence,
+/// Queues `job` on `worker`, to run against `db` and deliver to `callback`.
+///
+/// A refused submission - the queue is full, or the pool is gone - is reported
+/// right away: the error state is set, `OnQueryError` fires on the next drain,
+/// and `false` goes back to the native.
+pub fn submit(
+    plugin: &mut MysqlPlugin,
+    worker: Option<Worker>,
+    db: DbPool,
+    job: Job,
+    callback: Callback,
+    conn_id: i32,
+) -> bool {
+    let label = job.label();
+    let name = callback.name().to_string();
+    let Some(worker) = worker else {
+        refuse(
+            plugin,
+            label,
+            name,
+            conn_id,
+            "no worker thread is available",
+        );
+        return false;
+    };
+    let queued = worker.submit(
+        move || job.run(&db),
+        move |(query, outcome)| deliver(conn_id, &query, outcome, &callback),
+    );
+    match queued {
+        Ok(()) => true,
+        Err(SubmitError::Full) => {
+            refuse(plugin, label, name, conn_id, "the query queue is full");
+            false
+        }
+        Err(SubmitError::Closed) => {
+            refuse(plugin, label, name, conn_id, "the connection is closing");
+            false
         }
     }
+}
 
-    #[test]
-    fn new_manager_is_empty() {
-        let mgr = QueryManager::new();
-        assert_eq!(mgr.pending_count(), 0);
+fn refuse(plugin: &mut MysqlPlugin, query: String, callback: String, conn_id: i32, why: &str) {
+    let message = format!("Query not queued: {why}.");
+    static REPORTED: Throttle = Throttle::new(Duration::from_secs(1));
+    if let Some(suppressed) = REPORTED.check() {
+        // Refusals come in bursts - a queue fills because a script submits
+        // faster than the database answers - and one line each turned a burst
+        // of 3000 into 3000 console lines. `OnQueryError` still fires for
+        // every one.
+        let tail = crate::callback::suppressed_tail(suppressed);
+        Logger::error_detail(
+            &format!("Query not queued on connection {conn_id}: {why}{tail}."),
+            &format!("{message}{tail}"),
+        );
+    }
+    plugin.connections.set_error(
+        conn_id,
+        ErrorState::new(MysqlError::QueryFailed, message.clone()),
+    );
+    // Not from inside the native: the script is in the middle of the call that
+    // was refused, and the public may well queue another query.
+    samp::mainthread::post(move || {
+        crate::callback::fire_on_query_error(0, &message, &callback, &query, conn_id);
+    });
+}
+
+/// Back on the main thread with a finished statement.
+fn deliver(
+    conn_id: i32,
+    query: &str,
+    outcome: Result<CacheEntry, QueryError>,
+    callback: &Callback,
+) {
+    match outcome {
+        Err(error) => {
+            Logger::error_detail(
+                &format!(
+                    "Query failed on connection {conn_id} (error {}). \
+                     See logs/mysql.log for details.",
+                    error.code
+                ),
+                &format!("Query error: {}", error.message),
+            );
+            samp::plugin::with_instance::<MysqlPlugin, _>(|plugin| {
+                plugin.connections.set_error(
+                    conn_id,
+                    ErrorState::new(MysqlError::QueryFailed, error.message.clone()),
+                );
+            });
+            crate::callback::fire_on_query_error(
+                i32::from(error.code),
+                &error.message,
+                callback.name(),
+                query,
+                conn_id,
+            );
+        }
+        Ok(cache) => {
+            if callback.is_empty() {
+                return;
+            }
+            // The callback reads its rows through `cache_*` natives, which take
+            // the plugin themselves: it is only borrowed around the call.
+            // Pushed, called, popped - or none of it: a callback without its
+            // cache would read another one's rows, and a pop without a push
+            // would take that other callback's cache away.
+            let pushed = samp::plugin::with_instance::<MysqlPlugin, _>(|plugin| {
+                plugin.cache.push_active(cache);
+            });
+            if pushed.is_none() {
+                Logger::error("A query callback was skipped: the plugin was busy.");
+                return;
+            }
+            crate::callback::invoke(callback);
+            samp::plugin::with_instance::<MysqlPlugin, _>(|plugin| {
+                plugin.cache.pop_active();
+            });
+        }
+    }
+}
+
+impl MysqlPlugin {
+    /// Queues `job` behind every earlier ordered statement of `conn_id`.
+    pub fn queue_ordered(
+        &mut self,
+        conn_id: i32,
+        db: DbPool,
+        job: Job,
+        callback: Callback,
+    ) -> bool {
+        let worker = self.queries.ordered(conn_id);
+        submit(self, worker, db, job, callback, conn_id)
     }
 
-    #[test]
-    fn poll_results_empty() {
-        let mut mgr = QueryManager::new();
-        let results = mgr.poll_results();
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn ordered_results_fifo() {
-        let mut mgr = QueryManager::new();
-
-        // Send results out of order: 2, 0, 1
-        mgr.accept(empty_result(2, true));
-        mgr.accept(empty_result(0, true));
-        mgr.accept(empty_result(1, true));
-
-        let results = mgr.poll_results();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].sequence, 0);
-        assert_eq!(results[1].sequence, 1);
-        assert_eq!(results[2].sequence, 2);
-    }
-
-    #[test]
-    fn ordered_results_partial_dispatch() {
-        let mut mgr = QueryManager::new();
-
-        // Send sequence 1 but not 0 — should block dispatch
-        mgr.accept(empty_result(1, true));
-
-        let results = mgr.poll_results();
-        assert!(results.is_empty()); // sequence 0 is missing
-
-        // Now send sequence 0
-        mgr.accept(empty_result(0, true));
-
-        let results = mgr.poll_results();
-        assert_eq!(results.len(), 2); // 0 and 1 dispatched
-        assert_eq!(results[0].sequence, 0);
-        assert_eq!(results[1].sequence, 1);
-    }
-
-    #[test]
-    fn parallel_results_dispatch_immediately() {
-        let mut mgr = QueryManager::new();
-
-        mgr.accept(empty_result(0, false));
-        mgr.accept(empty_result(0, false));
-
-        let results = mgr.poll_results();
-        assert_eq!(results.len(), 2);
-    }
-
-    #[test]
-    fn mixed_ordered_and_parallel() {
-        let mut mgr = QueryManager::new();
-
-        // Ordered sequence 0
-        mgr.accept(empty_result(0, true));
-        // Parallel (no order)
-        mgr.accept(empty_result(0, false));
-
-        let results = mgr.poll_results();
-        assert_eq!(results.len(), 2);
-        // First should be ordered (sequence 0), second parallel
-        assert!(results[0].ordered);
-        assert!(!results[1].ordered);
-    }
-
-    #[test]
-    fn callback_info_construction() {
-        let info = CallbackInfo {
-            name: "OnData".to_string(),
-            format: "dis".to_string(),
-            params: vec![
-                CallbackParam::Int(42),
-                CallbackParam::Int(1),
-                CallbackParam::String("test".to_string()),
-            ],
-        };
-        assert_eq!(info.name, "OnData");
-        assert_eq!(info.format, "dis");
-        assert_eq!(info.params.len(), 3);
+    /// Queues `job` to run as soon as a parallel thread is free.
+    pub fn queue_parallel(
+        &mut self,
+        conn_id: i32,
+        db: DbPool,
+        job: Job,
+        callback: Callback,
+    ) -> bool {
+        let worker = self.queries.parallel();
+        submit(self, worker, db, job, callback, conn_id)
     }
 }

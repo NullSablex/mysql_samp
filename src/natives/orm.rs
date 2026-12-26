@@ -1,3 +1,4 @@
+use samp::amx::GlobalVar;
 use samp::args::Args;
 use samp::native;
 use samp::prelude::*;
@@ -5,10 +6,9 @@ use samp::prelude::*;
 use crate::connection::EscapeMode;
 use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
-use crate::natives::query::parse_variadic_params;
 use crate::orm::{OrmError, OrmInstance, OrmVarBinding};
 use crate::plugin::MysqlPlugin;
-use crate::query::CallbackInfo;
+use crate::query::Job;
 
 /// One of the five threaded CRUD operations exposed to Pawn.
 ///
@@ -104,40 +104,40 @@ impl MysqlPlugin {
 
     /// orm_select(orm_id, const callback[] = "", const format[] = "", {Float,_}:...)
     #[native(name = "orm_select", raw)]
-    pub fn orm_select(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.run_orm_op(OrmOp::Select, args)
+    pub fn orm_select(&mut self, amx: &Amx, args: Args) -> bool {
+        self.run_orm_op(amx, OrmOp::Select, args)
     }
 
     /// orm_update(orm_id, const callback[] = "", const format[] = "", {Float,_}:...)
     #[native(name = "orm_update", raw)]
-    pub fn orm_update(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.run_orm_op(OrmOp::Update, args)
+    pub fn orm_update(&mut self, amx: &Amx, args: Args) -> bool {
+        self.run_orm_op(amx, OrmOp::Update, args)
     }
 
     /// orm_insert(orm_id, const callback[] = "", const format[] = "", {Float,_}:...)
     #[native(name = "orm_insert", raw)]
-    pub fn orm_insert(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.run_orm_op(OrmOp::Insert, args)
+    pub fn orm_insert(&mut self, amx: &Amx, args: Args) -> bool {
+        self.run_orm_op(amx, OrmOp::Insert, args)
     }
 
     /// orm_delete(orm_id, const callback[] = "", const format[] = "", {Float,_}:...)
     #[native(name = "orm_delete", raw)]
-    pub fn orm_delete(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.run_orm_op(OrmOp::Delete, args)
+    pub fn orm_delete(&mut self, amx: &Amx, args: Args) -> bool {
+        self.run_orm_op(amx, OrmOp::Delete, args)
     }
 
     /// orm_save(orm_id, const callback[] = "", const format[] = "", {Float,_}:...)
     /// INSERT when the key column is empty, UPDATE otherwise.
     #[native(name = "orm_save", raw)]
-    pub fn orm_save(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.run_orm_op(OrmOp::Save, args)
+    pub fn orm_save(&mut self, amx: &Amx, args: Args) -> bool {
+        self.run_orm_op(amx, OrmOp::Save, args)
     }
 
     /// Shared pipeline for the five threaded CRUD natives. Parses the
     /// common prelude (orm_id, callback, format), looks up the instance,
     /// asks `op` to build the SQL string, resolves the pool, builds the
     /// callback descriptor and submits the query.
-    fn run_orm_op(&mut self, op: OrmOp, mut args: Args) -> bool {
+    fn run_orm_op(&mut self, amx: &Amx, op: OrmOp, mut args: Args) -> bool {
         let Some(orm_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -179,29 +179,17 @@ impl MysqlPlugin {
             return self.reject_sync(&format!("ORM {name}"), conn_id);
         }
 
-        let callback_info = if callback_str.is_empty() {
-            None
-        } else {
-            let params = parse_variadic_params(&mut args, &format_str, 3);
-            Some(CallbackInfo {
-                name: callback_str,
-                format: format_str,
-                params,
-            })
+        let callback = crate::callback::capture(amx, &mut args, callback_str, &format_str, 3);
+        let job = Job::Query {
+            sql: query,
+            auto_reconnect: self.connections.get_auto_reconnect(conn_id),
         };
-
-        self.queries.submit_query(
-            pool,
-            query,
-            callback_info,
-            conn_id,
-            self.connections.get_auto_reconnect(conn_id),
-        )
+        self.queue_ordered(conn_id, pool, job, callback)
     }
 
     /// orm_apply_cache(orm_id, row = 0)
     #[native(name = "orm_apply_cache")]
-    pub fn orm_apply_cache(&mut self, amx: &Amx, orm_id: i32, row: i32) -> bool {
+    pub fn orm_apply_cache(&mut self, _amx: &Amx, orm_id: i32, row: i32) -> bool {
         let Some(cache) = self.cache.get_active() else {
             Logger::warn("ORM apply_cache failed: no active cache.");
             self.connections.global_error = ErrorState::new(
@@ -230,14 +218,14 @@ impl MysqlPlugin {
             return false;
         }
 
-        inst.apply_cache(amx, cache, row_idx);
+        inst.apply_cache(cache, row_idx);
         inst.errno = OrmError::Ok;
         true
     }
 
     /// orm_addvar_int(orm_id, &var, const column_name[])
     #[native(name = "orm_addvar_int", raw)]
-    pub fn orm_addvar_int(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn orm_addvar_int(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(orm_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -251,8 +239,11 @@ impl MysqlPlugin {
             return false;
         };
 
+        let Some(var) = bind_global(amx, var_ref.address(), 1, "int") else {
+            return false;
+        };
         inst.variables.push(OrmVarBinding::Int {
-            amx_addr: var_ref.address(),
+            var,
             column: column.to_string(),
         });
         true
@@ -260,7 +251,7 @@ impl MysqlPlugin {
 
     /// orm_addvar_float(orm_id, &Float:var, const column_name[])
     #[native(name = "orm_addvar_float", raw)]
-    pub fn orm_addvar_float(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn orm_addvar_float(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(orm_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -274,8 +265,11 @@ impl MysqlPlugin {
             return false;
         };
 
+        let Some(var) = bind_global(amx, var_ref.address(), 1, "float") else {
+            return false;
+        };
         inst.variables.push(OrmVarBinding::Float {
-            amx_addr: var_ref.address(),
+            var,
             column: column.to_string(),
         });
         true
@@ -283,7 +277,7 @@ impl MysqlPlugin {
 
     /// orm_addvar_string(orm_id, var[], var_max_len, const column_name[])
     #[native(name = "orm_addvar_string", raw)]
-    pub fn orm_addvar_string(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn orm_addvar_string(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(orm_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -309,9 +303,13 @@ impl MysqlPlugin {
             return false;
         };
 
+        // `max_len` was range-checked above, so it is positive.
+        let cells = usize::try_from(max_len).unwrap_or(0);
+        let Some(var) = bind_global(amx, var_ref.address(), cells, "string") else {
+            return false;
+        };
         inst.variables.push(OrmVarBinding::String {
-            amx_addr: var_ref.address(),
-            max_len,
+            var,
             column: column.to_string(),
         });
         true
@@ -349,5 +347,23 @@ impl MysqlPlugin {
 
         inst.key_column = Some(column_name.to_string());
         true
+    }
+}
+
+/// Binds a script variable for later reads and writes, refusing what cannot
+/// be bound: a local (its address means nothing once the native returns, and
+/// writing it when a cache is applied would corrupt whatever the stack holds
+/// then) or a buffer whose `max_len` runs past the script's data.
+fn bind_global(amx: &Amx, address: i32, cells: usize, kind: &str) -> Option<GlobalVar> {
+    match GlobalVar::new(amx, address, cells) {
+        Ok(var) => Some(var),
+        Err(_) => {
+            Logger::warn(&format!(
+                "ORM addvar_{kind} failed: the variable must be a global (or static) and, for \
+                 a string, at least max_len cells long. A local cannot be bound: it is gone by \
+                 the time the query runs."
+            ));
+            None
+        }
     }
 }

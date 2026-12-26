@@ -19,7 +19,7 @@ impl MysqlPlugin {
     ) -> AmxResult<bool> {
         let error = self.connections.get_error(conn_id);
         let msg = error.message.clone();
-        dest.write_str(dest_len, &msg)?;
+        dest.write_str_truncated(dest_len, &msg)?;
         Ok(true)
     }
 }

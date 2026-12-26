@@ -110,7 +110,7 @@ impl MysqlPlugin {
     ) -> AmxResult<bool> {
         match self.connections.get_status(conn_id) {
             Some(status) => {
-                dest.write_str(dest_len, &status)?;
+                dest.write_str_truncated(dest_len, &status)?;
                 Ok(true)
             }
             None => {
@@ -146,20 +146,21 @@ impl MysqlPlugin {
         dest_len: usize,
     ) -> AmxResult<bool> {
         // An unencrypted session is not a failure to report through the error
-        // state: it is the answer. The empty string says it, and the return
-        // value distinguishes it from a connection that does not exist.
+        // state: it is the answer. The buffer is left empty and `false` comes
+        // back, as for an unknown id - `mysql_tls_active` is the yes/no.
         let cipher = self
             .connections
             .tls_cipher(conn_id)
             .unwrap_or("")
             .to_owned();
-        dest.write_str(dest_len, &cipher)?;
+        dest.write_str_truncated(dest_len, &cipher)?;
         Ok(!cipher.is_empty())
     }
 
     #[native(name = "mysql_close")]
     pub fn mysql_close(&mut self, _amx: &Amx, connection_id: i32) -> bool {
         if self.connections.disconnect(connection_id) {
+            self.queries.close_connection(connection_id);
             // Statements and transactions bound to this connection can never
             // execute again; dropping them keeps the maps from growing.
             self.stmts.destroy_by_conn(connection_id);
@@ -187,7 +188,7 @@ impl MysqlPlugin {
     ) -> AmxResult<bool> {
         match self.connections.get_charset(conn_id) {
             Some(charset) => {
-                dest.write_str(dest_len, &charset)?;
+                dest.write_str_truncated(dest_len, &charset)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -196,7 +197,7 @@ impl MysqlPlugin {
 
     #[native(name = "mysql_unprocessed_queries")]
     pub fn mysql_unprocessed_queries(&mut self, _amx: &Amx) -> i32 {
-        i32::try_from(self.queries.pending_count()).unwrap_or(i32::MAX)
+        i32::try_from(self.queries.pending()).unwrap_or(i32::MAX)
     }
 
     #[native(name = "mysql_log")]

@@ -21,10 +21,11 @@ native mysql_connect(const host[], const user[], const password[], const databas
 !!! warning "This one native does block"
 
     Every *query* in the plugin is non-blocking, but `mysql_connect` is not:
-    it opens a connection and waits for the handshake before returning the id.
-    Measured against a local MariaDB it costs around 10 ms, and around 70 ms
-    with TLS; a database on another host, or one that is not answering, costs
-    whatever the network and `MYSQL_OPT_CONNECT_TIMEOUT` say.
+    it opens the pool's first 2 connections and waits for their handshakes
+    before returning the id. Measured against a local MariaDB it costs around
+    10 ms, and around 70 ms with TLS; the rest of the pool opens later, on
+    demand, from the query threads. A database that is not answering costs up
+    to `MYSQL_OPT_CONNECT_TIMEOUT` — **10 seconds when the option is not set**.
 
     That is fine where it belongs — `OnGameModeInit`, before anyone is
     connected. It is not fine in a player callback: reconnecting there freezes

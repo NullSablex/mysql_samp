@@ -7,10 +7,9 @@
 //! binary protocol, so there is no text for a value to break out of and no
 //! escaping to get wrong.
 
-use std::collections::HashMap;
-
 use mysql::Value;
 use samp::amx::AmxIdent;
+use samp::handles::HandleMap;
 
 /// Upper bound on parameters bound to one statement. MySQL's own limit is
 /// 65535; this is a sanity ceiling so a runaway loop in Pawn cannot grow the
@@ -19,18 +18,14 @@ pub const MAX_STMT_PARAMS: usize = 4096;
 
 pub struct Statement {
     pub conn_id: i32,
-    /// AMX that created the statement, so it can be reclaimed when that script
-    /// is unloaded — a gamemode restart would otherwise leak every handle.
-    pub amx_ident: AmxIdent,
     pub query: String,
     pub params: Vec<Value>,
 }
 
 impl Statement {
-    fn new(conn_id: i32, amx_ident: AmxIdent, query: String) -> Self {
+    fn new(conn_id: i32, query: String) -> Self {
         Self {
             conn_id,
-            amx_ident,
             query,
             params: Vec::new(),
         }
@@ -47,29 +42,27 @@ impl Statement {
 }
 
 pub struct StmtManager {
-    statements: HashMap<i32, Statement>,
-    next_id: i32,
+    /// Owned by the script that created each one, so a gamemode restart
+    /// reclaims them instead of leaking every handle.
+    statements: HandleMap<Statement>,
 }
 
 impl StmtManager {
     pub fn new() -> Self {
         Self {
-            statements: HashMap::new(),
-            next_id: 1,
+            statements: HandleMap::new(),
         }
     }
 
     pub fn create(&mut self, conn_id: i32, amx_ident: AmxIdent, query: String) -> i32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
         self.statements
-            .insert(id, Statement::new(conn_id, amx_ident, query));
-        id
+            .insert_for(amx_ident, Statement::new(conn_id, query))
+            .unwrap_or(0)
     }
 
     /// Drops every statement owned by an unloaded AMX.
     pub fn destroy_by_amx(&mut self, ident: AmxIdent) {
-        self.statements.retain(|_, stmt| stmt.amx_ident != ident);
+        self.statements.remove_owned_by(ident);
     }
 
     /// Drops every statement bound to a closed connection. They could never
@@ -79,17 +72,17 @@ impl StmtManager {
     }
 
     pub fn get(&self, id: i32) -> Option<&Statement> {
-        self.statements.get(&id)
+        self.statements.get(id)
     }
 
     pub fn destroy(&mut self, id: i32) -> bool {
-        self.statements.remove(&id).is_some()
+        self.statements.remove(id).is_some()
     }
 
     /// Appends a bound value. Fails when the statement is unknown or the
     /// parameter ceiling is reached.
     pub fn bind(&mut self, id: i32, value: Value) -> bool {
-        let Some(stmt) = self.statements.get_mut(&id) else {
+        let Some(stmt) = self.statements.get_mut(id) else {
             return false;
         };
         if stmt.params.len() >= MAX_STMT_PARAMS {
@@ -101,7 +94,7 @@ impl StmtManager {
 
     /// Drops the bound values, keeping the statement for reuse.
     pub fn reset(&mut self, id: i32) -> bool {
-        let Some(stmt) = self.statements.get_mut(&id) else {
+        let Some(stmt) = self.statements.get_mut(id) else {
             return false;
         };
         stmt.params.clear();
