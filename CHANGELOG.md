@@ -4,6 +4,51 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versioning follows [Semantic Versioning](https://semver.org/). Older entries live under [`changelog/`](changelog/).
 
+## [1.5.0] — 2026/12/29
+
+The query pipeline moves onto rust-samp's worker pools, callbacks and handle maps. No native was added, removed or renamed, but `mysql_query` now really runs in order, and several calls that could freeze the server now have a limit. Read **Changed** before upgrading: a few behaviours a gamemode may rely on are different.
+
+### Changed
+
+- **`mysql_query` runs in submission order.** Each connection has one serial queue: a statement starts only after the previous one on that connection has finished, and the callbacks arrive in the same order. Until now only the callbacks were ordered — every query got its own thread and its own pool connection, so a `CREATE TABLE` followed by an `INSERT` raced. The same queue serves `mysql_query_file`, `mysql_stmt_execute`, transactions and the ORM. Order is per connection; `mysql_pquery` and `mysql_stmt_pexecute` stay unordered.
+- **A fixed set of threads instead of one per query.** The ordered queues share 8 threads and `mysql_pquery` uses 32, all started with the plugin with a 256 KiB stack. A burst of queries can no longer exhaust the address space of the 32-bit server. Each connection holds at most 16 384 waiting statements; past that the native returns `false` and `OnQueryError` fires with `errorid` 0.
+- **The callback runs in the script that made the call**, not in the first script that has a public with that name. A filterscript's query now answers the filterscript. A result whose script was unloaded first (`gmx`, `unloadfs`) is dropped instead of reaching the script loaded in its place, and an error raised inside a callback is logged with the callback's name.
+- **`mysql_connect` waits 10 seconds at most by default.** Without `MYSQL_OPT_CONNECT_TIMEOUT` it used to wait for the operating system: measured at 134 seconds with the database host down, during which the server was frozen. It also opens 2 connections up front instead of the driver's 10; the rest of the pool opens on demand from the query threads.
+- **A native on the server thread waits at most 2 seconds for a free connection.** With a small `MYSQL_OPT_POOL_SIZE` and slow queries holding every connection, `mysql_status` and similar calls waited for the whole queue to drain.
+- **A `dest` buffer that is too small truncates instead of failing.** `mysql_error`, `mysql_status`, `mysql_get_charset`, `mysql_tls_cipher`, `cache_get_value*`, `cache_get_field_name` and `cache_get_query_string` cut the text on a character boundary and return `true`. `mysql_escape_string` keeps refusing: an escaped value cut short can end in a lone backslash.
+- **The ORM binds only global or `static` variables.** A local is refused with `false` and a log line; before, it was accepted and the query later wrote into stack memory that belonged to something else. Every read and write checks the address against the script again.
+- **rust-samp 3.6.0 → 3.7.0** (rust-samp-sdk 3.7.1, rust-samp-codegen 1.7.0), from crates.io, which provides the worker lanes, the per-script callbacks and the handle maps above.
+
+### Added
+
+- **Slow natives are logged.** A native that keeps the server thread for more than 500 ms is logged with its name and duration.
+- **Repeated refusals are throttled.** A refused submission or an invalid callback format is logged at most once per second, followed by how many were suppressed in between.
+
+### Fixed
+
+- **Handle ids that wrapped around could overwrite a live handle.** Connections, statements, transactions, ORM instances, option sets and saved caches now live in handle maps that skip ids still in use, and what an unloaded script left behind is released.
+- **`mysql_format` with `max_len` 0** is refused with a clear message instead of an opaque failure.
+- **`cache_get_row_count` and `cache_get_field_count` document their `-1`** for "no active result" in the include.
+- **The migration guide listed `mysql_query_file` and `mysql_connect_file` as removed**; both exist. The docs, the include, the examples and `CONTRIBUTING.md` now describe the ordering, timeouts, truncation and ORM rules above.
+
+### Security
+
+- **`serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659)**, and the yanked `serde` 1.0.229 and `pin-project-lite` 0.2.17 left the lockfile. (`d613f27`)
+
+`cargo audit` reports no known vulnerabilities. The informational RUSTSEC-2025-0134 warning (`rustls-pemfile` unmaintained) is unchanged from 1.4.1.
+
+### Dependencies
+
+- Routine updates across the Dependabot cargo groups, among them `rustls` 0.23.49, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `cc` 1.16.0, `thiserror` 2.0.27, `uuid` 1.30.0, `smallvec` 1.16.7, `flate2` 1.1.11, `socket2` 0.6.7 and the TOML parser family. (#85, #88, #91, #93–#95, #100, #102, #111, #114, #118, #119)
+
+### CI / tooling
+
+- **One path-filtered CI entry point.** `ci.yml` maps the diff to the checks it affects (Rust, Pawn encoding, docs, audit, CodeQL) and skips the rest; a final `CI` job is the only required status. Release Drafter left (the release notes come from this file) and Scorecard no longer runs on every push.
+- **The Rust toolchain is pinned** in `rust-toolchain.toml`, now at 1.101.0, so a new Rust release cannot break unrelated PRs; Dependabot proposes each bump. (#103, #120)
+- **The documentation site moved from MkDocs Material to Zensical** (now 0.1.8). (#96, #99, #104, #109, #113, #116, #121)
+- **Issues and PRs are labelled automatically** by type, area and path, from `.github/labels.json`.
+- Action pins refreshed. (#86, #89, #90, #92, #98, #101, #107, #112, #115, #117)
+
 ## [1.4.1] — 2026/10/23
 
 Dependency-only patch release. There are no Pawn API or behaviour changes; the update closes two TLS certificate-validation advisories published after 1.4.0 and refreshes the dependency and CI pins accumulated since that release.
