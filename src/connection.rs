@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,14 +6,65 @@ use mysql::{
     ClientIdentity, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, PooledConn, SslOpts,
 };
 
+use samp::handles::HandleMap;
+
 use crate::cache::{CacheEntry, CacheRow, ResultSet};
 use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
 use crate::options::MysqlOptions;
 
-/// Lower bound used when `MYSQL_OPT_POOL_SIZE` sets the ceiling. Matches the
-/// driver default, clamped so it never exceeds the requested maximum.
-const DEFAULT_POOL_MIN: usize = 10;
+/// Connections the driver pool opens up front and keeps.
+///
+/// The driver opens its minimum inside `mysql_connect`, on the server thread,
+/// one after the other. Its own default of 10 made the connect cost ten
+/// round trips (and ten TLS handshakes) before the gamemode could go on; the
+/// rest now open on demand, from the query threads. Two, so a diagnostic
+/// native on the server thread finds an idle connection while a query runs.
+const POOL_MIN: usize = 2;
+
+/// Ceiling when `MYSQL_OPT_POOL_SIZE` is not set; the driver's default.
+const DEFAULT_POOL_MAX: usize = 100;
+
+/// Connect timeout when `MYSQL_OPT_CONNECT_TIMEOUT` is not set.
+///
+/// `mysql_connect` runs on the server thread and returns the id right away,
+/// so it blocks for as long as the connect takes. Left to the OS, a database
+/// host that does not answer held the server frozen for over two minutes
+/// (measured: 134 s) - a gamemode that connects at start-up never came up.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest the server thread waits for a free pooled connection.
+///
+/// Workers may wait as long as they need; the server thread may not. With a
+/// small `MYSQL_OPT_POOL_SIZE` and slow queries holding every connection,
+/// `mysql_status` waited for the whole queue to drain (measured: 3 s with
+/// eight one-second queries on a pool of two), and so did every player.
+pub const MAIN_THREAD_WAIT: Duration = Duration::from_secs(2);
+
+/// Which thread is asking for a connection - see [`MAIN_THREAD_WAIT`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    Worker,
+    MainThread,
+}
+
+fn take_conn(pool: &Pool, wait: Wait) -> Result<PooledConn, QueryError> {
+    let conn = match wait {
+        Wait::Worker => pool.get_conn(),
+        Wait::MainThread => pool.try_get_conn(MAIN_THREAD_WAIT),
+    };
+    conn.map_err(|e| QueryError {
+        code: 0,
+        message: match wait {
+            Wait::MainThread => format!(
+                "no free connection within {} s; every pooled connection is busy \
+                 (raise MYSQL_OPT_POOL_SIZE): {e}",
+                MAIN_THREAD_WAIT.as_secs()
+            ),
+            Wait::Worker => e.to_string(),
+        },
+    })
+}
 
 struct ConnectionEntry {
     pool: Pool,
@@ -33,16 +83,14 @@ pub struct QueryError {
 }
 
 pub struct ConnectionManager {
-    connections: HashMap<i32, ConnectionEntry>,
-    next_id: i32,
+    connections: HandleMap<ConnectionEntry>,
     pub global_error: ErrorState,
 }
 
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
-            connections: HashMap::new(),
-            next_id: 1,
+            connections: HandleMap::new(),
             global_error: ErrorState::ok(),
         }
     }
@@ -70,11 +118,12 @@ impl ConnectionManager {
                 .db_name(Some(database))
         };
 
-        let builder = if let Some(timeout) = options.connect_timeout {
-            builder.tcp_connect_timeout(Some(Duration::from_secs(u64::from(timeout))))
-        } else {
-            builder
-        };
+        let timeout = options
+            .connect_timeout
+            .map_or(DEFAULT_CONNECT_TIMEOUT, |secs| {
+                Duration::from_secs(u64::from(secs))
+            });
+        let builder = builder.tcp_connect_timeout(Some(timeout));
 
         let builder = if options.ssl {
             let mut ssl_opts = SslOpts::default();
@@ -127,27 +176,22 @@ impl ConnectionManager {
             builder
         };
 
-        // Pool ceiling. The driver defaults to min 10 / max 100; a smaller max
-        // is the usual reason to touch this, so the minimum is clamped below it
-        // rather than left at 10 (which `PoolConstraints::new` would reject).
-        let builder = match options.pool_size {
-            Some(max) => {
-                let max = usize::try_from(max).unwrap_or(usize::MAX);
-                let min = DEFAULT_POOL_MIN.min(max);
-                match PoolConstraints::new(min, max) {
-                    Some(constraints) => {
-                        builder.pool_opts(PoolOpts::default().with_constraints(constraints))
-                    }
-                    None => {
-                        Logger::warn(&format!(
-                            "MYSQL_OPT_POOL_SIZE={max} is not a usable pool size; \
-                             keeping the driver default."
-                        ));
-                        builder
-                    }
-                }
+        // Pool bounds. A smaller ceiling is the usual reason to set
+        // MYSQL_OPT_POOL_SIZE, so the minimum is clamped below it.
+        let max = options.pool_size.map_or(DEFAULT_POOL_MAX, |max| {
+            usize::try_from(max).unwrap_or(usize::MAX)
+        });
+        let builder = match PoolConstraints::new(POOL_MIN.min(max), max) {
+            Some(constraints) => {
+                builder.pool_opts(PoolOpts::default().with_constraints(constraints))
             }
-            None => builder,
+            None => {
+                Logger::warn(&format!(
+                    "MYSQL_OPT_POOL_SIZE={max} is not a usable pool size; \
+                     keeping the driver default."
+                ));
+                builder
+            }
         };
 
         // Force UTF-8 encoding on every connection for safe string escaping
@@ -191,30 +235,26 @@ impl ConnectionManager {
         };
 
         self.global_error = ErrorState::ok();
-
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.connections.insert(
-            id,
-            ConnectionEntry {
-                pool,
-                last_error: ErrorState::ok(),
-                auto_reconnect: options.auto_reconnect,
-                escape_mode,
-                tls_cipher,
-            },
-        );
-
-        id
+        let entry = ConnectionEntry {
+            pool,
+            last_error: ErrorState::ok(),
+            auto_reconnect: options.auto_reconnect,
+            escape_mode,
+            tls_cipher,
+        };
+        // `HandleMap` has no limit set, so it always finds an id.
+        self.connections.insert(entry).unwrap_or(0)
     }
 
+    /// Forgets the connection. Statements already queued on it still run and
+    /// still reach their callbacks: they hold the driver pool themselves.
     pub fn disconnect(&mut self, id: i32) -> bool {
-        self.connections.remove(&id).is_some()
+        self.connections.remove(id).is_some()
     }
 
     pub fn get_status(&mut self, conn_id: i32) -> Option<String> {
-        let entry = self.connections.get(&conn_id)?;
-        let mut conn = entry.pool.get_conn().ok()?;
+        let entry = self.connections.get(conn_id)?;
+        let mut conn = take_conn(&entry.pool, Wait::MainThread).ok()?;
         let keys = [
             "Uptime",
             "Threads_connected",
@@ -240,44 +280,44 @@ impl ConnectionManager {
             return &self.global_error;
         }
         self.connections
-            .get(&conn_id)
+            .get(conn_id)
             .map(|e| &e.last_error)
             .unwrap_or(&self.global_error)
     }
 
     /// Returns a clone of the Pool for a given connection (for use in threads).
     pub fn get_pool(&self, conn_id: i32) -> Option<Pool> {
-        self.connections.get(&conn_id).map(|e| e.pool.clone())
+        self.connections.get(conn_id).map(|e| e.pool.clone())
     }
 
     /// Returns the auto_reconnect setting for a connection (defaults to true if not found).
     pub fn get_auto_reconnect(&self, conn_id: i32) -> bool {
         self.connections
-            .get(&conn_id)
+            .get(conn_id)
             .map(|e| e.auto_reconnect)
             .unwrap_or(true)
     }
 
     /// Sets the last error for a connection.
     pub fn set_error(&mut self, conn_id: i32, error: ErrorState) {
-        if let Some(entry) = self.connections.get_mut(&conn_id) {
+        if let Some(entry) = self.connections.get_mut(conn_id) {
             entry.last_error = error;
         }
     }
 
     /// Checks if a connection ID exists.
     pub fn exists(&self, conn_id: i32) -> bool {
-        self.connections.contains_key(&conn_id)
+        self.connections.contains(conn_id)
     }
 
     /// Sets the character set for a connection by executing `SET NAMES`.
     pub fn set_charset(&mut self, conn_id: i32, charset: &str) -> bool {
-        let entry = match self.connections.get(&conn_id) {
+        let entry = match self.connections.get(conn_id) {
             Some(e) => e,
             None => return false,
         };
 
-        match entry.pool.get_conn() {
+        match take_conn(&entry.pool, Wait::MainThread) {
             Ok(mut conn) => {
                 let query = format!("SET NAMES '{}'", escape_string(charset, entry.escape_mode));
                 conn.query_drop(&query).is_ok()
@@ -291,7 +331,7 @@ impl ConnectionManager {
     /// The cipher the session negotiated, or `None` when it is unencrypted or
     /// the id is unknown.
     pub fn tls_cipher(&self, conn_id: i32) -> Option<&str> {
-        self.connections.get(&conn_id)?.tls_cipher.as_deref()
+        self.connections.get(conn_id)?.tls_cipher.as_deref()
     }
 
     /// Whether the session is encrypted. An unknown id reads as not encrypted:
@@ -303,14 +343,14 @@ impl ConnectionManager {
 
     pub fn escape_mode(&self, conn_id: i32) -> EscapeMode {
         self.connections
-            .get(&conn_id)
+            .get(conn_id)
             .map_or(EscapeMode::Backslash, |entry| entry.escape_mode)
     }
 
     /// Gets the current character set for a connection.
     pub fn get_charset(&self, conn_id: i32) -> Option<String> {
-        let entry = self.connections.get(&conn_id)?;
-        let mut conn = entry.pool.get_conn().ok()?;
+        let entry = self.connections.get(conn_id)?;
+        let mut conn = take_conn(&entry.pool, Wait::MainThread).ok()?;
         let result: Option<String> = conn.query_first("SELECT @@character_set_connection").ok()?;
         result
     }
@@ -483,11 +523,12 @@ pub fn attempt_transaction(
 /// around it would suggest an atomicity that the server does not provide.
 ///
 /// Returns the cache of the last statement.
-pub fn attempt_script(pool: &Pool, statements: &[String]) -> Result<CacheEntry, QueryError> {
-    let mut conn = pool.get_conn().map_err(|e| QueryError {
-        code: 0,
-        message: e.to_string(),
-    })?;
+pub fn attempt_script(
+    pool: &Pool,
+    statements: &[String],
+    wait: Wait,
+) -> Result<CacheEntry, QueryError> {
+    let mut conn = take_conn(pool, wait)?;
 
     let mut last: Option<CacheEntry> = None;
     for (index, statement) in statements.iter().enumerate() {
@@ -540,19 +581,14 @@ pub fn attempt_query(
     pool: &Pool,
     query: &str,
     auto_reconnect: bool,
+    wait: Wait,
 ) -> Result<CacheEntry, QueryError> {
-    let mut conn = pool.get_conn().map_err(|e| QueryError {
-        code: 0,
-        message: e.to_string(),
-    })?;
+    let mut conn = take_conn(pool, wait)?;
 
     match execute_query(&mut conn, query) {
         Err(ref e) if auto_reconnect && e.code == 0 => {
             drop(conn);
-            let mut conn2 = pool.get_conn().map_err(|e2| QueryError {
-                code: 0,
-                message: e2.to_string(),
-            })?;
+            let mut conn2 = take_conn(pool, wait)?;
             execute_query(&mut conn2, query)
         }
         other => other,

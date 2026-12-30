@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use samp::handles::HandleMap;
 
 use crate::logger::Logger;
 
@@ -154,8 +154,7 @@ impl CacheEntry {
 /// and completing a callback pops it. Saved caches persist independently.
 pub struct CacheManager {
     active_stack: Vec<CacheEntry>,
-    saved: HashMap<i32, CacheEntry>,
-    next_saved_id: i32,
+    saved: HandleMap<CacheEntry>,
     manual_active: Option<i32>,
     /// Result of the last blocking call, which has no callback to be active
     /// inside of.
@@ -172,8 +171,7 @@ impl CacheManager {
     pub fn new() -> Self {
         Self {
             active_stack: Vec::new(),
-            saved: HashMap::new(),
-            next_saved_id: 1,
+            saved: HandleMap::new(),
             manual_active: None,
             sync_active: None,
         }
@@ -195,7 +193,7 @@ impl CacheManager {
     /// Mutable view of the active cache, needed by `cache_set_result`.
     pub fn get_active_mut(&mut self) -> Option<&mut CacheEntry> {
         if let Some(id) = self.manual_active {
-            return self.saved.get_mut(&id);
+            return self.saved.get_mut(id);
         }
         // The stack wins over the blocking slot, and it is non-empty exactly
         // while a callback is running: inside a callback, "the current cache"
@@ -210,7 +208,7 @@ impl CacheManager {
 
     pub fn get_active(&self) -> Option<&CacheEntry> {
         if let Some(id) = self.manual_active {
-            return self.saved.get(&id);
+            return self.saved.get(id);
         }
         if self.active_stack.is_empty() {
             return self.sync_active.as_ref();
@@ -239,10 +237,7 @@ impl CacheManager {
             active.duplicate()
         };
 
-        let id = self.next_saved_id;
-        self.next_saved_id = self.next_saved_id.wrapping_add(1).max(1);
-        self.saved.insert(id, cloned);
-        id
+        self.saved.insert(cloned).unwrap_or(0)
     }
 
     /// Deletes a saved cache by ID.
@@ -250,7 +245,7 @@ impl CacheManager {
         if self.manual_active == Some(id) {
             self.manual_active = None;
         }
-        self.saved.remove(&id).is_some()
+        self.saved.remove(id).is_some()
     }
 
     /// Manually activates a saved cache (overrides stack top).
@@ -287,7 +282,7 @@ impl CacheManager {
     }
 
     pub fn set_active(&mut self, id: i32) -> bool {
-        if self.saved.contains_key(&id) {
+        if self.saved.contains(id) {
             self.manual_active = Some(id);
             true
         } else {
@@ -306,7 +301,7 @@ impl CacheManager {
 
     /// Checks if a saved cache ID is valid.
     pub fn is_valid(&self, id: i32) -> bool {
-        self.saved.contains_key(&id)
+        self.saved.contains(id)
     }
 
     /// Checks if any cache is currently active.
@@ -722,18 +717,6 @@ mod tests {
         assert!(!mgr.is_valid(id + 1));
     }
 
-    #[test]
-    fn manager_wrapping_saved_id() {
-        let mut mgr = CacheManager::new();
-        mgr.next_saved_id = i32::MAX;
-        mgr.push_active(sample_entry());
-
-        let id1 = mgr.save();
-        assert_eq!(id1, i32::MAX);
-
-        let id2 = mgr.save();
-        assert!(id2 >= 1); // wraps, never 0
-    }
     // Blocking-call result slot.
 
     #[test]

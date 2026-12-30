@@ -33,9 +33,9 @@ Remove every `MySQL:`, `Cache:`, `ORM:`, `MySQLOpt:`, `E_ORM_ERROR:` and `E_MYSQ
 | `Cache:mysql_query(handle, query, use_cache)` | `mysql_query(connId, query, MYSQL_SYNC)` | No longer a native of its own, since one that exists gets copied into player callbacks. Writing `MYSQL_SYNC` where the callback goes blocks that one call and leaves the result readable on the next line, which is the R41-4 shape. Refused inside a callback |
 | `mysql_tquery(handle, query, cb, fmt, ...)` | `mysql_query(connId, query, cb, fmt, ...)` | Same behavior (threaded, FIFO) |
 | `mysql_pquery(handle, query, cb, fmt, ...)` | `mysql_pquery(connId, query, cb, fmt, ...)` | Same behavior (threaded, no order) |
-| `mysql_query_file(file)` / `mysql_tquery_file(file)` | *removed* | Not supported |
+| `mysql_query_file(file)` / `mysql_tquery_file(file)` | `mysql_query_file(connId, path, cb, fmt, ...)` | Threaded and in order by default; `MYSQL_SYNC` as the callback makes it blocking, like the old `mysql_query_file` |
 
-> In R41-4, `mysql_query` was synchronous. In mysql_samp the same name is always threaded — equivalent to the old `mysql_tquery`.
+> In R41-4, `mysql_query` was synchronous. In mysql_samp the same name is threaded unless given `MYSQL_SYNC` — equivalent to the old `mysql_tquery`: statements on one connection run one at a time, in order.
 
 ## mysql_format: `%s` now escapes
 
@@ -142,7 +142,7 @@ ORM error enum:
 | `mysql_set_option(opt, type, ...)` | `mysql_options_set_int(opt, type, val)` / `mysql_options_set_str(opt, type, val[])` |
 | `mysql_close(MySQL:handle)` | `mysql_close(connId)` |
 | `mysql_stat(dest, max_len, MySQL:handle)` | `mysql_status(connId, dest, max_len)` |
-| `mysql_connect_file(file)` | *removed* |
+| `mysql_connect_file(file)` | `mysql_connect_file(path = "mysql.ini", options = 0)` — reads `host`/`user`/`password`/`database` from a `key = value` file |
 | `mysql_global_options(type, val)` | *removed* |
 
 **Argument order changed:** in R41-4, the `MySQL:handle` is the last (optional) parameter on most calls. In mysql_samp, the `connId` is always the **first** parameter.
@@ -193,8 +193,6 @@ Same parameters, no `MySQL:` tag on the last one.
 | R41-4 | Why |
 |---|---|
 | `Cache:mysql_query(handle, query, use_cache)` | The synchronous version blocked the server tick |
-| `mysql_tquery_file(...)` / `mysql_query_file(...)` | Not supported |
-| `mysql_connect_file(file)` | Not supported |
 | `mysql_global_options(type, val)` | Not applicable |
 | `cache_get_result_count(&dest)` | Multi-result sets — not used by SA-MP gamemodes |
 | `cache_set_result(idx)` | Multi-result sets |

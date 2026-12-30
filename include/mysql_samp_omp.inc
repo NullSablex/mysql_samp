@@ -23,13 +23,15 @@
  * include always matches the binary it shipped with. Comparing it at start-up
  * is how a gamemode catches an include left behind by an upgrade.
  */
-#define MYSQL_SAMP_VERSION "1.4.1"
+#define MYSQL_SAMP_VERSION "1.5.0"
 
 // Connection options
 enum {
     MYSQL_OPT_PORT = 0,
     MYSQL_OPT_SSL,
     MYSQL_OPT_SSL_CA,
+    // Seconds MySQL_Connect waits for the database host. Default 10: the call
+    // runs on the server thread, so this bounds how long the server can freeze.
     MYSQL_OPT_CONNECT_TIMEOUT,
     MYSQL_OPT_AUTO_RECONNECT,
     // Client certificate chain (PEM/DER) for mutual TLS. Needs MYSQL_OPT_SSL_KEY.
@@ -151,6 +153,10 @@ native bool:MySQL_OptionsSetStr(handle, option, const value[]) = mysql_options_s
 
 /**
  * Opens a connection pool.
+ *
+ * Blocks the server thread until the first 2 connections are open (the rest
+ * open on demand), at most MYSQL_OPT_CONNECT_TIMEOUT - 10 s by default. Call
+ * it from OnGameModeInit, not from a player callback.
  *
  * @param host      hostname, IPv4, IPv6 in brackets ([::1]), or a path
  *                  starting with / for a unix socket
@@ -360,7 +366,8 @@ native bool:MySQL_Tick() = mysql_tick;
  * @param connId   connection whose sql_mode picks the escaping rules; pass the
  *                 real one when the server may run NO_BACKSLASH_ESCAPES (0 assumes
  *                 the MySQL default)
- * @return true on success, false on failure
+ * @return true on success, false if dest is too small (never truncates: a
+ *         value cut short could end in a lone backslash)
  */
 native bool:MySQL_EscapeString(const src[], dest[], max_len = sizeof(dest), connId = 0) = mysql_escape_string;
 
@@ -488,14 +495,16 @@ native bool:MySQL_StmtPExecute(stmtId, const callback[] = "", const format[] = "
 /**
  * Rows in the active result set.
  *
- * @return the row count
+ * @return the row count, or -1 when no result set is active (outside a
+ *         query callback and with no cache set active)
  */
 native Cache_GetRowCount() = cache_get_row_count;
 
 /**
  * Columns in the active result set.
  *
- * @return the field count
+ * @return the field count, or -1 when no result set is active (outside a
+ *         query callback and with no cache set active)
  */
 native Cache_GetFieldCount() = cache_get_field_count;
 
@@ -786,7 +795,8 @@ native bool:ORM_ApplyCache(orm_id, row = 0) = orm_apply_cache;
  * Binds an int variable to a column.
  *
  * @param orm_id       ORM id
- * @param var          the variable (read on write, written on load)
+ * @param var          a global or static variable (read on write, written on
+ *                     load); a local is refused
  * @param column_name  column name
  * @return true on success, false if the id is unknown
  */
@@ -796,7 +806,7 @@ native bool:ORM_AddVarInt(orm_id, &var, const column_name[]) = orm_addvar_int;
  * Binds a float variable to a column.
  *
  * @param orm_id       ORM id
- * @param var          the variable
+ * @param var          a global or static variable; a local is refused
  * @param column_name  column name
  * @return true on success, false if the id is unknown
  */
@@ -806,7 +816,7 @@ native bool:ORM_AddVarFloat(orm_id, &Float:var, const column_name[]) = orm_addva
  * Binds a string variable to a column.
  *
  * @param orm_id       ORM id
- * @param var          the buffer
+ * @param var          a global or static buffer; a local is refused
  * @param var_max_len  size of the buffer (capped at 4096)
  * @param column_name  column name
  * @return true on success, false on a bad id or length

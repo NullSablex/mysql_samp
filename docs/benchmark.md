@@ -84,7 +84,7 @@ R41-4 has no direct equivalent of mysql_samp's `mysql_query`. The closest one is
 | Plugin | FIFO native | Behavior |
 |---|---|---|
 | R41-4 | `mysql_tquery` | Thread pool; callbacks dispatched via `process_tick` — several per tick when MySQL responds fast enough (loopback) |
-| mysql_samp | `mysql_query` | One thread per query; results reordered through an `mpsc` channel, callbacks delivered in submission order regardless of tick |
+| mysql_samp | `mysql_query` | Serial queue per connection over a shared pool of 8 threads; statements run and callbacks arrive in submission order |
 
 The gamemode-visible semantics are equivalent (N queries, callbacks in submission order). R41-4's Stage 1 throughput depends on MySQL latency: in loopback it wins; with remote MySQL it loses, because the per-tick dispatch becomes the bottleneck.
 
@@ -216,8 +216,8 @@ Sync: std::mutex around every MySQL C API call
 ### mysql_samp
 
 ```
-GameMode ──► mysql_query()  ──► FIFO queue over an mpsc channel (NEVER blocks)
-         ──► mysql_pquery() ──► parallel pool over an mpsc channel
+GameMode ──► mysql_query()  ──► serial queue per connection, 8 shared threads (NEVER blocks)
+         ──► mysql_pquery() ──► 32 shared threads, no order
 
 Sync: enforced by Rust's type system (no manual mutex)
 ```

@@ -8,7 +8,7 @@ use crate::connection::{EscapeMode, escape_string};
 use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
 use crate::plugin::MysqlPlugin;
-use crate::query::{CallbackInfo, CallbackParam};
+use crate::query::Job;
 
 /// The value a script writes where the callback goes to make one call block.
 ///
@@ -35,7 +35,7 @@ impl MysqlPlugin {
     /// mysql_query(connId, const query[], const callback[] = "", const format[] = "", {Float,_}:...)
     /// Non-blocking threaded query with FIFO ordering.
     #[native(name = "mysql_query", raw)]
-    pub fn mysql_query(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn mysql_query(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(conn_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -58,6 +58,7 @@ impl MysqlPlugin {
         };
 
         self.submit_query(
+            amx,
             QueryRequest {
                 conn_id,
                 query: &query_str.to_string(),
@@ -73,7 +74,7 @@ impl MysqlPlugin {
     /// mysql_pquery(connId, const query[], const callback[] = "", const format[] = "", {Float,_}:...)
     /// Non-blocking parallel query (no order guarantee).
     #[native(name = "mysql_pquery", raw)]
-    pub fn mysql_pquery(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn mysql_pquery(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(conn_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -96,6 +97,7 @@ impl MysqlPlugin {
         };
 
         self.submit_query(
+            amx,
             QueryRequest {
                 conn_id,
                 query: &query_str.to_string(),
@@ -109,7 +111,7 @@ impl MysqlPlugin {
     }
 
     /// Internal: submits a query (ordered or parallel).
-    fn submit_query(&mut self, req: QueryRequest<'_>, args: &mut Args) -> bool {
+    fn submit_query(&mut self, amx: &Amx, req: QueryRequest<'_>, args: &mut Args) -> bool {
         let Some(pool) = self.connections.get_pool(req.conn_id) else {
             Logger::warn("Query failed: invalid connection ID.");
             self.connections.global_error = ErrorState::new(
@@ -125,33 +127,21 @@ impl MysqlPlugin {
             return self.run_blocking(&pool, req.query, req.conn_id, auto_reconnect);
         }
 
-        let callback_info = if req.callback.is_empty() {
-            None
-        } else {
-            let params = parse_variadic_params(args, req.format, req.variadic_start);
-            Some(CallbackInfo {
-                name: req.callback.to_string(),
-                format: req.format.to_string(),
-                params,
-            })
+        let callback = crate::callback::capture(
+            amx,
+            args,
+            req.callback.to_string(),
+            req.format,
+            req.variadic_start,
+        );
+        let job = Job::Query {
+            sql: req.query.to_string(),
+            auto_reconnect,
         };
-
         if req.ordered {
-            self.queries.submit_query(
-                pool,
-                req.query.to_string(),
-                callback_info,
-                req.conn_id,
-                auto_reconnect,
-            )
+            self.queue_ordered(req.conn_id, pool, job, callback)
         } else {
-            self.queries.submit_pquery(
-                pool,
-                req.query.to_string(),
-                callback_info,
-                req.conn_id,
-                auto_reconnect,
-            )
+            self.queue_parallel(req.conn_id, pool, job, callback)
         }
     }
 
@@ -208,7 +198,12 @@ impl MysqlPlugin {
             return false;
         }
 
-        match crate::connection::attempt_query(pool, query, auto_reconnect) {
+        match crate::connection::attempt_query(
+            pool,
+            query,
+            auto_reconnect,
+            crate::connection::Wait::MainThread,
+        ) {
             Ok(entry) => {
                 self.cache.set_sync_result(entry);
                 self.connections.set_error(conn_id, ErrorState::ok());
@@ -227,14 +222,7 @@ impl MysqlPlugin {
                     conn_id,
                     ErrorState::new(MysqlError::QueryFailed, e.message.clone()),
                 );
-                callback::fire_on_query_error(
-                    &self.amx_list,
-                    code,
-                    &e.message,
-                    SYNC_CALLBACK,
-                    query,
-                    conn_id,
-                );
+                callback::fire_on_query_error(code, &e.message, SYNC_CALLBACK, query, conn_id);
                 false
             }
         }
@@ -267,7 +255,11 @@ impl MysqlPlugin {
             path
         ));
 
-        match crate::connection::attempt_script(pool, statements) {
+        match crate::connection::attempt_script(
+            pool,
+            statements,
+            crate::connection::Wait::MainThread,
+        ) {
             Ok(entry) => {
                 self.cache.set_sync_result(entry);
                 self.connections.set_error(conn_id, ErrorState::ok());
@@ -286,14 +278,7 @@ impl MysqlPlugin {
                     conn_id,
                     ErrorState::new(MysqlError::QueryFailed, e.message.clone()),
                 );
-                callback::fire_on_query_error(
-                    &self.amx_list,
-                    code,
-                    &e.message,
-                    SYNC_CALLBACK,
-                    path,
-                    conn_id,
-                );
+                callback::fire_on_query_error(code, &e.message, SYNC_CALLBACK, path, conn_id);
                 false
             }
         }
@@ -316,7 +301,7 @@ impl MysqlPlugin {
     /// The path comes from your gamemode, so treat it like any other file it
     /// opens: do not build it from player input.
     #[native(name = "mysql_query_file", raw)]
-    pub fn mysql_query_file(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn mysql_query_file(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(conn_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -369,24 +354,14 @@ impl MysqlPlugin {
             return self.run_blocking_script(&pool, &statements, &path, conn_id);
         }
 
-        let callback_info = if callback.is_empty() {
-            None
-        } else {
-            let params = parse_variadic_params(&mut args, &format, 4);
-            Some(CallbackInfo {
-                name: callback,
-                format,
-                params,
-            })
-        };
+        let callback = crate::callback::capture(amx, &mut args, callback, &format, 4);
 
         Logger::info(&format!(
             "Running {} statement(s) from '{}'.",
             statements.len(),
             path
         ));
-        self.queries
-            .submit_script(pool, statements, callback_info, conn_id)
+        self.queue_ordered(conn_id, pool, Job::Script(statements), callback)
     }
 
     /// mysql_tick()
@@ -395,7 +370,6 @@ impl MysqlPlugin {
     /// SA-MP and native Open Multiplayer.
     #[native(name = "mysql_tick")]
     pub fn mysql_tick(&mut self, _amx: &Amx) -> bool {
-        self.process_pending_queries();
         true
     }
 
@@ -416,6 +390,9 @@ impl MysqlPlugin {
         conn_id: i32,
     ) -> AmxResult<bool> {
         let escaped = escape_string(src, self.connections.escape_mode(conn_id));
+        // Deliberately not truncated: cut short, an escaped value can end in a
+        // lone backslash that escapes the closing quote of the query it is
+        // pasted into. A buffer too small is an error, not a shorter string.
         dest.write_str(dest_len, &escaped)?;
         Ok(true)
     }
@@ -439,6 +416,15 @@ impl MysqlPlugin {
         let Some(format_str) = args.next_arg::<AmxString>() else {
             return 0;
         };
+        // Not even room for the terminator: nothing can be written, and the
+        // script almost always meant `sizeof(dest)`.
+        if max_len == 0 {
+            Logger::warn(
+                "mysql_format: max_len is 0, so nothing fits in the destination; \
+                 pass sizeof(dest).",
+            );
+            return 0;
+        }
 
         let fmt = format_str.to_string();
         let specs = parse_format(&fmt);
@@ -484,49 +470,8 @@ impl MysqlPlugin {
         // failure never reached the server. Nothing was sent here, so 0 it is -
         // inventing a plugin-specific number would break that contract. The
         // per-connection errno still reports MYSQL_ERROR_QUERY_FAILED.
-        callback::fire_on_query_error(&self.amx_list, 0, msg, callback, path, conn_id);
+        callback::fire_on_query_error(0, msg, callback, path, conn_id);
     }
-}
-
-/// Parses variadic callback parameters based on the format string.
-/// Unknown format characters trigger a warning but are otherwise skipped.
-pub fn parse_variadic_params(args: &mut Args, format: &str, start: usize) -> Vec<CallbackParam> {
-    let mut params = Vec::new();
-    let mut offset = start;
-    let mut unknown = 0usize;
-
-    for ch in format.chars() {
-        match ch {
-            'd' | 'i' => {
-                let val: i32 = args.get::<Ref<i32>>(offset).map(|r| *r).unwrap_or(0);
-                params.push(CallbackParam::Int(val));
-                offset += 1;
-            }
-            'f' => {
-                let val: f32 = args.get::<Ref<f32>>(offset).map(|r| *r).unwrap_or(0.0);
-                params.push(CallbackParam::Float(val));
-                offset += 1;
-            }
-            's' => {
-                let val: String = args
-                    .get::<AmxString>(offset)
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                params.push(CallbackParam::String(val));
-                offset += 1;
-            }
-            _ => unknown += 1,
-        }
-    }
-
-    if unknown > 0 {
-        Logger::warn(&format!(
-            "callback format string contains {} unknown specifier(s) — only 'd', 'i', 'f', 's' are recognized.",
-            unknown
-        ));
-    }
-
-    params
 }
 
 // ---------------------------------------------------------------------------

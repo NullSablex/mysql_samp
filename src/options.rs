@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use samp::amx::AmxIdent;
+use samp::handles::HandleMap;
 
 #[derive(Debug, Clone)]
 pub struct MysqlOptions {
@@ -67,31 +68,35 @@ impl MysqlOptionKind {
 }
 
 pub struct OptionsManager {
-    options: HashMap<i32, MysqlOptions>,
-    next_id: i32,
+    /// Owned by the script that created each one, reclaimed when it unloads:
+    /// there is no native to free an options handle.
+    options: HandleMap<MysqlOptions>,
 }
 
 impl OptionsManager {
     pub fn new() -> Self {
         Self {
-            options: HashMap::new(),
-            next_id: 1,
+            options: HandleMap::new(),
         }
     }
 
-    pub fn create(&mut self) -> i32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.options.insert(id, MysqlOptions::default());
-        id
+    pub fn create(&mut self, owner: AmxIdent) -> i32 {
+        self.options
+            .insert_for(owner, MysqlOptions::default())
+            .unwrap_or(0)
+    }
+
+    /// Drops every options handle an unloaded script created.
+    pub fn destroy_by_amx(&mut self, owner: AmxIdent) {
+        self.options.remove_owned_by(owner);
     }
 
     pub fn get(&self, id: i32) -> Option<&MysqlOptions> {
-        self.options.get(&id)
+        self.options.get(id)
     }
 
     pub fn set_int(&mut self, id: i32, option: MysqlOptionKind, value: i32) -> bool {
-        let Some(opts) = self.options.get_mut(&id) else {
+        let Some(opts) = self.options.get_mut(id) else {
             return false;
         };
 
@@ -127,7 +132,7 @@ impl OptionsManager {
     }
 
     pub fn set_str(&mut self, id: i32, option: MysqlOptionKind, value: String) -> bool {
-        let Some(opts) = self.options.get_mut(&id) else {
+        let Some(opts) = self.options.get_mut(id) else {
             return false;
         };
 
@@ -145,6 +150,10 @@ impl OptionsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owner() -> AmxIdent {
+        AmxIdent::from(std::ptr::dangling_mut::<samp::raw::types::AMX>())
+    }
 
     // MysqlOptionKind tests
 
@@ -183,7 +192,7 @@ mod tests {
     #[test]
     fn tls_options_use_the_right_setter() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
 
         assert!(mgr.set_str(id, MysqlOptionKind::SslCert, "cert.pem".into()));
         assert!(mgr.set_str(id, MysqlOptionKind::SslKey, "key.pem".into()));
@@ -221,15 +230,15 @@ mod tests {
     #[test]
     fn create_returns_incremental_ids() {
         let mut mgr = OptionsManager::new();
-        assert_eq!(mgr.create(), 1);
-        assert_eq!(mgr.create(), 2);
-        assert_eq!(mgr.create(), 3);
+        assert_eq!(mgr.create(owner()), 1);
+        assert_eq!(mgr.create(owner()), 2);
+        assert_eq!(mgr.create(owner()), 3);
     }
 
     #[test]
     fn get_returns_created_options() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         let opts = mgr.get(id).unwrap();
         assert_eq!(opts.port, 3306);
     }
@@ -244,7 +253,7 @@ mod tests {
     #[test]
     fn set_int_port() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(mgr.set_int(id, MysqlOptionKind::Port, 3307));
         assert_eq!(mgr.get(id).unwrap().port, 3307);
     }
@@ -252,7 +261,7 @@ mod tests {
     #[test]
     fn set_int_ssl() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(mgr.set_int(id, MysqlOptionKind::Ssl, 1));
         assert!(mgr.get(id).unwrap().ssl);
 
@@ -263,7 +272,7 @@ mod tests {
     #[test]
     fn set_int_connect_timeout() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(mgr.set_int(id, MysqlOptionKind::ConnectTimeout, 10));
         assert_eq!(mgr.get(id).unwrap().connect_timeout, Some(10));
     }
@@ -271,7 +280,7 @@ mod tests {
     #[test]
     fn set_int_auto_reconnect() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(mgr.set_int(id, MysqlOptionKind::AutoReconnect, 0));
         assert!(!mgr.get(id).unwrap().auto_reconnect);
         assert!(mgr.set_int(id, MysqlOptionKind::AutoReconnect, 1));
@@ -281,7 +290,7 @@ mod tests {
     #[test]
     fn set_int_rejects_ssl_ca() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(!mgr.set_int(id, MysqlOptionKind::SslCa, 1));
     }
 
@@ -294,7 +303,7 @@ mod tests {
     #[test]
     fn set_str_ssl_ca() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(mgr.set_str(id, MysqlOptionKind::SslCa, "/path/to/ca.pem".to_string()));
         assert_eq!(
             mgr.get(id).unwrap().ssl_ca.as_deref(),
@@ -305,21 +314,21 @@ mod tests {
     #[test]
     fn set_str_rejects_port() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(!mgr.set_str(id, MysqlOptionKind::Port, "3307".to_string()));
     }
 
     #[test]
     fn set_str_rejects_ssl() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(!mgr.set_str(id, MysqlOptionKind::Ssl, "true".to_string()));
     }
 
     #[test]
     fn set_str_rejects_connect_timeout() {
         let mut mgr = OptionsManager::new();
-        let id = mgr.create();
+        let id = mgr.create(owner());
         assert!(!mgr.set_str(id, MysqlOptionKind::ConnectTimeout, "10".to_string()));
     }
 
@@ -327,15 +336,5 @@ mod tests {
     fn set_str_invalid_id() {
         let mut mgr = OptionsManager::new();
         assert!(!mgr.set_str(999, MysqlOptionKind::SslCa, "ca.pem".to_string()));
-    }
-
-    #[test]
-    fn wrapping_id_overflow() {
-        let mut mgr = OptionsManager::new();
-        mgr.next_id = i32::MAX;
-        let id1 = mgr.create();
-        assert_eq!(id1, i32::MAX);
-        let id2 = mgr.create();
-        assert!(id2 >= 1); // wraps to positive value, never 0
     }
 }

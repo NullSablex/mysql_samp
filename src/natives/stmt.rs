@@ -5,9 +5,8 @@ use samp::prelude::*;
 
 use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
-use crate::natives::query::parse_variadic_params;
 use crate::plugin::MysqlPlugin;
-use crate::query::CallbackInfo;
+use crate::query::Job;
 
 impl MysqlPlugin {
     /// mysql_stmt_new(connId, const query[])
@@ -69,8 +68,8 @@ impl MysqlPlugin {
     /// Non-blocking, FIFO-ordered like `mysql_query`. The result reaches the
     /// callback through the usual cache stack.
     #[native(name = "mysql_stmt_execute", raw)]
-    pub fn mysql_stmt_execute(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.submit_stmt(args, true)
+    pub fn mysql_stmt_execute(&mut self, amx: &Amx, args: Args) -> bool {
+        self.submit_stmt(amx, args, true)
     }
 
     /// mysql_stmt_pexecute(stmtId, const callback[] = "", const format[] = "", {Float,_}:...)
@@ -78,12 +77,12 @@ impl MysqlPlugin {
     /// Parallel counterpart of `mysql_stmt_execute`, mirroring `mysql_pquery`:
     /// no ordering guarantee, dispatched as soon as it completes.
     #[native(name = "mysql_stmt_pexecute", raw)]
-    pub fn mysql_stmt_pexecute(&mut self, _amx: &Amx, args: Args) -> bool {
-        self.submit_stmt(args, false)
+    pub fn mysql_stmt_pexecute(&mut self, amx: &Amx, args: Args) -> bool {
+        self.submit_stmt(amx, args, false)
     }
 
     /// Shared body of the two execute natives. `ordered` picks FIFO or parallel.
-    fn submit_stmt(&mut self, mut args: Args, ordered: bool) -> bool {
+    fn submit_stmt(&mut self, amx: &Amx, mut args: Args, ordered: bool) -> bool {
         let Some(stmt_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -137,36 +136,16 @@ impl MysqlPlugin {
             return self.reject_sync(native, conn_id);
         }
 
-        let callback_info = if callback.is_empty() {
-            None
-        } else {
-            let params = parse_variadic_params(&mut args, &format, 3);
-            Some(CallbackInfo {
-                name: callback,
-                format,
-                params,
-            })
+        let callback = crate::callback::capture(amx, &mut args, callback, &format, 3);
+        let job = Job::Prepared {
+            sql: query,
+            params,
+            auto_reconnect: self.connections.get_auto_reconnect(conn_id),
         };
-
-        let auto_reconnect = self.connections.get_auto_reconnect(conn_id);
         if ordered {
-            self.queries.submit_prepared(
-                pool,
-                query,
-                params,
-                callback_info,
-                conn_id,
-                auto_reconnect,
-            )
+            self.queue_ordered(conn_id, pool, job, callback)
         } else {
-            self.queries.submit_pprepared(
-                pool,
-                query,
-                params,
-                callback_info,
-                conn_id,
-                auto_reconnect,
-            )
+            self.queue_parallel(conn_id, pool, job, callback)
         }
     }
 }

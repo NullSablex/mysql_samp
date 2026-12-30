@@ -36,7 +36,7 @@ impl MysqlPlugin {
 
         match entry.field_name(idx) {
             Some(name) => {
-                dest.write_str(dest_len, name)?;
+                dest.write_str_truncated(dest_len, name)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -61,7 +61,7 @@ impl MysqlPlugin {
 
         match entry.get_value(row_idx, col_idx) {
             Some(Some(val)) => {
-                dest.write_str(dest_len, val)?;
+                dest.write_str_truncated(dest_len, val)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -119,7 +119,7 @@ impl MysqlPlugin {
 
         match entry.get_value(row_idx, col) {
             Some(Some(val)) => {
-                dest.write_str(dest_len, val)?;
+                dest.write_str_truncated(dest_len, val)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -243,7 +243,7 @@ impl MysqlPlugin {
         };
 
         let query = entry.query_string().to_string();
-        dest.write_str(dest_len, &query)?;
+        dest.write_str_truncated(dest_len, &query)?;
         Ok(true)
     }
 

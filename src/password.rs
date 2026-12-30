@@ -8,17 +8,14 @@
 //! on a worker thread and reports back through the same tick-drained channel
 //! the query pipeline uses.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::thread;
-
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use samp::call::Arg;
+use samp::callback::Callback;
+use samp::worker::Pool;
 
-use crate::plugin::MysqlPlugin;
-use crate::query::CallbackInfo;
+use crate::logger::Logger;
 
 /// Why a password operation failed. A fixed set, not a string, so the failure
 /// channel cannot carry a fragment of the password into a log.
@@ -40,11 +37,6 @@ pub enum PasswordOutcome {
     Failed(PasswordFailure),
 }
 
-pub struct PasswordResult {
-    pub outcome: PasswordOutcome,
-    pub callback: CallbackInfo,
-}
-
 /// Upper bound on jobs waiting for a worker.
 ///
 /// Each queued job is small (a password and a callback), but the queue is fed
@@ -55,78 +47,44 @@ const MAX_QUEUED_JOBS: usize = 512;
 /// Hard cap on worker threads.
 ///
 /// Argon2id at the default parameters costs ~19 MiB *per concurrent hash*, so
-/// concurrency is a memory multiplier, not just a CPU one. Spawning a thread
-/// per request would let a few hundred simultaneous logins allocate gigabytes;
-/// a fixed pool bounds the footprint to `workers * 19 MiB` and makes the rest
-/// queue instead.
+/// concurrency is a memory multiplier, not just a CPU one. A fixed pool bounds
+/// the footprint to `workers * 19 MiB` and makes the rest queue instead.
 const MAX_WORKERS: usize = 4;
 
-type Job = (Box<dyn FnOnce() -> PasswordOutcome + Send>, CallbackInfo);
+/// Argon2 itself is not recursive; its 19 MiB live on the heap.
+const WORKER_STACK_BYTES: usize = 256 * 1024;
 
-/// Runs Argon2id work on a bounded worker pool and collects the results.
+/// Runs Argon2id work on a bounded worker pool.
 pub struct PasswordManager {
-    jobs: mpsc::SyncSender<Job>,
-    /// Results handed back by the workers, buffered until the next tick.
-    ready: Vec<PasswordResult>,
-    queued: Arc<AtomicU64>,
+    pool: Option<Pool>,
 }
 
 impl PasswordManager {
     pub fn new() -> Self {
-        let (jobs, job_rx) = mpsc::sync_channel::<Job>(MAX_QUEUED_JOBS);
-        let queued = Arc::new(AtomicU64::new(0));
-
-        // One receiver shared by every worker: whichever is idle takes the next
-        // job, so a slow hash never blocks the others.
-        let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
-
-        let workers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
             .clamp(1, MAX_WORKERS);
-
-        for _ in 0..workers {
-            let job_rx = job_rx.clone();
-            let queued = queued.clone();
-
-            thread::spawn(move || {
-                loop {
-                    // The lock is released before running the job, so workers
-                    // only serialize on picking work up, never on doing it.
-                    let job = {
-                        let guard = match job_rx.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        guard.recv()
-                    };
-
-                    let Ok((work, callback)) = job else {
-                        break; // sender dropped: plugin unloading
-                    };
-
-                    let outcome = work();
-                    queued.fetch_sub(1, Ordering::Relaxed);
-                    // Same route as a finished query: the main thread takes it
-                    // before `on_tick`, which is where the callback is fired.
-                    samp::mainthread::post_with::<MysqlPlugin>(move |plugin| {
-                        plugin
-                            .passwords
-                            .accept(PasswordResult { outcome, callback });
-                    });
-                }
-            });
-        }
-
-        Self {
-            jobs,
-            ready: Vec::new(),
-            queued,
-        }
+        let pool = Pool::builder("mysql-password")
+            .threads(threads)
+            .stack_size(WORKER_STACK_BYTES)
+            .queue_limit(MAX_QUEUED_JOBS)
+            .build();
+        let pool = match pool {
+            Ok(pool) => Some(pool),
+            Err(e) => {
+                Logger::error_detail(
+                    "Password hashing is unavailable: the process is out of threads. \
+                     See logs/mysql.log for details.",
+                    &format!("could not start the password pool: {e}"),
+                );
+                None
+            }
+        };
+        Self { pool }
     }
 
     /// Hashes `password` with Argon2id and default parameters.
-    pub fn submit_hash(&mut self, password: String, callback: CallbackInfo) -> bool {
+    pub fn submit_hash(&self, password: String, callback: Callback) -> bool {
         self.submit(callback, move || {
             let salt = SaltString::generate(&mut OsRng);
             match Argon2::default().hash_password(password.as_bytes(), &salt) {
@@ -138,16 +96,7 @@ impl PasswordManager {
     }
 
     /// Verifies `password` against a stored PHC string.
-    ///
-    /// The parameters (memory, iterations, salt) are read back from the hash
-    /// itself, so hashes produced with older settings keep verifying after the
-    /// defaults change.
-    pub fn submit_verify(
-        &mut self,
-        password: String,
-        hash: String,
-        callback: CallbackInfo,
-    ) -> bool {
+    pub fn submit_verify(&self, password: String, hash: String, callback: Callback) -> bool {
         self.submit(callback, move || match PasswordHash::new(&hash) {
             Ok(parsed) => PasswordOutcome::Verify(
                 Argon2::default()
@@ -160,28 +109,48 @@ impl PasswordManager {
 
     /// Queues a job. Returns false when the queue is full — refusing is better
     /// than growing without bound under a login flood.
-    fn submit<F>(&mut self, callback: CallbackInfo, work: F) -> bool
+    fn submit<F>(&self, callback: Callback, work: F) -> bool
     where
         F: FnOnce() -> PasswordOutcome + Send + 'static,
     {
-        match self.jobs.try_send((Box::new(work), callback)) {
-            Ok(()) => {
-                self.queued.fetch_add(1, Ordering::Relaxed);
-                true
+        let Some(pool) = &self.pool else {
+            return false;
+        };
+        pool.submit(work, move |outcome| deliver(outcome, callback))
+            .is_ok()
+    }
+}
+
+/// Back on the main thread: the result becomes the callback's first argument.
+fn deliver(outcome: PasswordOutcome, mut callback: Callback) {
+    let leading = match outcome {
+        PasswordOutcome::Hash(hash) => Arg::Str(hash),
+        PasswordOutcome::Verify(matched) => Arg::Int(i32::from(matched)),
+        PasswordOutcome::Failed(reason) => {
+            // A string literal per cause — nothing from the password flow
+            // reaches the log.
+            let detail = match reason {
+                PasswordFailure::Hashing => "Argon2id hashing failed (internal error).",
+                PasswordFailure::InvalidStoredHash => {
+                    "The stored hash is not a valid Argon2id PHC string."
+                }
+            };
+            Logger::error_detail(
+                "Password operation failed. See logs/mysql.log for details.",
+                detail,
+            );
+            // Reported as "did not match" / an empty hash rather than dropping
+            // the callback: a gamemode waiting on it would otherwise leave the
+            // player stuck forever. The hash natives report a string.
+            if matches!(reason, PasswordFailure::Hashing) {
+                Arg::Str(String::new())
+            } else {
+                Arg::Int(0)
             }
-            Err(_) => false,
         }
-    }
-
-    /// Drains everything finished since the last tick.
-    /// Takes a finished hash or verification from a worker thread.
-    pub fn accept(&mut self, result: PasswordResult) {
-        self.ready.push(result);
-    }
-
-    pub fn poll_results(&mut self) -> Vec<PasswordResult> {
-        std::mem::take(&mut self.ready)
-    }
+    };
+    callback.prepend(leading);
+    crate::callback::invoke(&callback);
 }
 
 #[cfg(test)]

@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "mysql_samp"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "argon2",
  "fern",
@@ -925,9 +925,9 @@ dependencies = [
 
 [[package]]
 name = "rust-samp"
-version = "3.6.0"
+version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "500793af78fd9784ab8a1fa09fad1b039e0a1dc7e6acfc41af23c7a737c29754"
+checksum = "5ee7a9173f580cf1c0f7b3b60687bbaa6d22a9d40565dc58e3614aad4e153d50"
 dependencies = [
  "fern",
  "flate2",
@@ -940,9 +940,9 @@ dependencies = [
 
 [[package]]
 name = "rust-samp-codegen"
-version = "1.6.0"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6f90fbcc9557358882648f2f223ec7b11d868049e396c6493797c5a20e2f49e"
+checksum = "a6b3b7ff2699ffedf1e7328fd047e1a038bcb92dcbcefb4cc2a1960810e69bb7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -951,9 +951,9 @@ dependencies = [
 
 [[package]]
 name = "rust-samp-sdk"
-version = "3.6.0"
+version = "3.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61cce73cc9379ce327b087b57592d7e14741859008cd4df6aed1b6f2be46a365"
+checksum = "94f8fecbd2d8173b5d0354a92a68aeaf201dd31a172b3f5223388f05eeff5889"
 dependencies = [
  "bitflags 2.13.2",
 ]

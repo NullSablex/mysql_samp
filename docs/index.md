@@ -92,4 +92,4 @@ public OnGameModeExit()
 - **Password hashing**: `mysql_hash_password` / `mysql_verify_password` run Argon2id on a worker thread.
 - **Tick dispatch**: the unified `on_tick` from rust-samp v3 fires on both SA-MP (via `ProcessTick`) and Open Multiplayer native mode (via `ITimersComponent`). No Pawn timer is required.
 - **Server compatibility**: MySQL 5.7, 8.x and 9.x, plus MariaDB. The driver implements `caching_sha2_password` (the default since MySQL 8.0.4, and the only option since 9.0 removed `mysql_native_password`), including the RSA public-key exchange used for first authentication over a plaintext connection.
-- **Threading**: each `mysql_query` spawns a worker thread that pulls a connection from a `mysql::Pool`; results travel back over an `mpsc` channel and are dispatched on the next tick.
+- **Threading**: `mysql_query` statements wait in a serial queue per connection, served by 8 shared threads; `mysql_pquery` runs on 32 shared threads with no order. Each statement takes a connection from a `mysql::Pool`, and its callback runs on the next tick, in the script that made the call.

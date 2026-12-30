@@ -1,104 +1,76 @@
-use samp::amx::{AmxIdent, get as get_amx};
-use samp::exec_public;
+//! Callback plumbing shared by every native that queues work.
+
+use samp::amx::Amx;
+use samp::args::Args;
+use samp::callback::Callback;
+
+use std::time::Duration;
+
+use samp::throttle::Throttle;
 
 use crate::logger::Logger;
-use crate::query::{CallbackInfo, CallbackParam};
 
-/// Invokes a Pawn callback with the given parameters.
-/// Searches through the AMX list to find the public function.
-pub fn invoke_callback(amx_list: &[AmxIdent], info: &CallbackInfo) {
-    if info.name.is_empty() {
-        return;
-    }
-
-    for ident in amx_list {
-        let amx = match get_amx(*ident) {
-            Some(a) => a,
-            None => continue,
-        };
-
-        let idx = match amx.find_public(&info.name) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-
-        // Push parameters in reverse order (AMX stack convention)
-        let allocator = amx.allocator();
-        let format_chars: Vec<char> = info.format.chars().collect();
-        let mut push_ok = true;
-
-        for (i, ch) in format_chars.iter().enumerate().rev() {
-            let param = match info.params.get(i) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            match (ch, param) {
-                ('d' | 'i', CallbackParam::Int(v)) if amx.push(*v).is_err() => {
-                    push_ok = false;
-                    break;
-                }
-                ('f', CallbackParam::Float(v)) if amx.push(*v).is_err() => {
-                    push_ok = false;
-                    break;
-                }
-                ('s', CallbackParam::String(v)) => match allocator.allot_string(v) {
-                    Ok(s) => {
-                        if amx.push(s).is_err() {
-                            push_ok = false;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        push_ok = false;
-                        // The callback name is deliberately not interpolated:
-                        // `info` flows from a manager that may have handled a
-                        // password, and CodeQL cannot tell name from secret, so
-                        // keeping the message constant closes that path.
-                        Logger::error("Failed to allocate an AMX string for a callback argument.");
-                        break;
-                    }
-                },
-                _ => {}
-            }
-        }
-
-        if push_ok {
-            let _ = amx.exec(idx);
-        } else {
-            Logger::error("A callback was aborted: failed to push parameters to the AMX stack.");
-        }
-        break; // Only invoke in the first AMX that has the public
+/// `" (N more since the last report)"`, or nothing when none were held back.
+pub fn suppressed_tail(suppressed: u64) -> String {
+    if suppressed == 0 {
+        String::new()
+    } else {
+        format!(" ({suppressed} more since the last report)")
     }
 }
 
-/// Fires the OnQueryError forward on all AMX instances.
+/// Fires the `OnQueryError` forward in every script that defines it.
+///
+/// The order is the forward's:
+/// `OnQueryError(errorid, const error[], const callback[], const query[], connId)`.
 pub fn fire_on_query_error(
-    amx_list: &[AmxIdent],
     error_id: i32,
     error_msg: &str,
     callback: &str,
     query: &str,
     conn_id: i32,
 ) {
-    for ident in amx_list {
-        let amx = match get_amx(*ident) {
-            Some(a) => a,
-            None => continue,
-        };
+    samp::amx::broadcast(
+        "OnQueryError",
+        (error_id, error_msg, callback, query, conn_id),
+    );
+}
 
-        // The macro pushes its arguments in reverse (the AMX stack
-        // convention), so the order listed here is the order the public
-        // receives them in. It must match the forward:
-        //   OnQueryError(errorid, error[], callback[], query[], connId)
-        let _ = exec_public!(
-            amx,
-            "OnQueryError",
-            error_id,
-            error_msg => string,
-            callback => string,
-            query => string,
-            conn_id
-        );
+/// Calls `callback`, reporting what the server would print for its own call.
+///
+/// An AMX error inside the public - a stack overflow, an array index out of
+/// bounds - comes back from `amx_Exec` to whoever called it. For a callback
+/// that is the plugin, and dropping the error made a crashing callback look
+/// like one that was never called.
+pub fn invoke(callback: &Callback) {
+    if let Some(Err(error)) = callback.invoke() {
+        Logger::error(&format!(
+            "Run time error in callback {}: {error}",
+            callback.name()
+        ));
     }
+}
+
+/// The callback a native was asked to call: `name`, the arguments `format`
+/// describes starting at argument `start`, and the script that called the
+/// native, which is the one it will be called in.
+///
+/// Lenient on purpose, as the plugin always was: a specifier other than `d`,
+/// `i`, `f` or `s` is skipped, and a missing argument reads as `0` or an empty
+/// string - refusing them would turn a typo that used to work into a query
+/// that no longer runs. Both are reported, at most once a second.
+pub fn capture(amx: &Amx, args: &mut Args, name: String, format: &str, start: usize) -> Callback {
+    args.seek(start);
+    let (callback, issues) = Callback::capture_lenient(amx, args, name, format);
+    if !issues.is_empty() {
+        static REPORTED: Throttle = Throttle::new(Duration::from_secs(1));
+        if let Some(suppressed) = REPORTED.check() {
+            Logger::warn(&format!(
+                "callback '{}' format \"{format}\": {issues}{}",
+                callback.name(),
+                suppressed_tail(suppressed)
+            ));
+        }
+    }
+    callback
 }

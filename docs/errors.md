@@ -114,6 +114,11 @@ Detailed entries with timestamp:
 [2026-05-18 14:30:30] [WARN] cache_save failed: maximum saved caches reached (1024).
 ```
 
+Two warnings point at the gamemode rather than the database:
+
+- **Slow natives.** A native that keeps the server thread for more than 500 ms is logged with its name and duration — usually a `mysql_connect` to a host that does not answer, or a `MYSQL_SYNC` call on a slow query.
+- **Repeated refusals.** A refused submission or an invalid callback format is logged at most once per second; the next line says how many were suppressed in between (`(37 more since the last report)`), so a loop that fails every tick does not flood the log.
+
 If the directory or the file is not writable, the plugin emits **one** console error and then stops trying. This avoids flooding the console when the disk is full or permissions are wrong.
 
 #### Rotation

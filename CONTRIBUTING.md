@@ -107,10 +107,12 @@ greps for errors reports success for a file that never compiled.
 - **Nothing blocks the server tick.** There is no synchronous query native and
   reintroducing one is not on the table — a query that blocks freezes every
   player. Background work goes through the existing worker threads.
-- **Ordering is a property of callbacks, not of execution.** `mysql_query`
-  dispatches callbacks in submission order, but the statements themselves run
-  concurrently, each on its own connection. Anything that must be serialised
-  belongs in `mysql_query_file` or a transaction.
+- **Ordering is per connection.** `mysql_query` (and the file, statement,
+  transaction and ORM natives) go through one serial queue per connection: a
+  statement starts only after the previous one on that connection finished,
+  and callbacks arrive in the same order. `mysql_pquery` and
+  `mysql_stmt_pexecute` skip the queue and run concurrently. Do not add a
+  thread per query; new work goes through the existing worker pools.
 - **Tests must run without a database.** The suite is pure unit tests; a test
   that needs a live server is marked `#[ignore]` and says so, like the TLS one.
 - **Code, comments, logs, documentation and the include are en-US.** Commit

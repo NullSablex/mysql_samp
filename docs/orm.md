@@ -57,7 +57,7 @@ native bool:orm_clear_vars(orm_id);
 native bool:orm_setkey(orm_id, const column_name[]);
 ```
 
-- `orm_addvar_int` / `orm_addvar_float` take Pawn variables **by reference** — the ORM stores the AMX address, not the value, so changes from Pawn are picked up on the next query build.
+- `orm_addvar_int` / `orm_addvar_float` take Pawn variables **by reference** — the ORM stores the AMX address, not the value, so changes from Pawn are picked up on the next query build. The variable must be a **global** (or `static`): a local is gone by the time the query runs, so binding one is refused with `false` and a warning in the log. The address is checked against the script again on every read and write.
 - `orm_addvar_string` requires `1 <= var_max_len <= 4096`. Values outside that range are rejected (`false`). The 4096 cap protects the AMX heap against oversized writes when `orm_apply_cache` copies a column into the Pawn buffer.
 - `orm_delvar(column_name)` removes the binding whose column name matches exactly (case-sensitive).
 - `orm_clear_vars(orm_id)` drops every binding.

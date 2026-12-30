@@ -4,9 +4,8 @@ use samp::prelude::*;
 
 use crate::error::{ErrorState, MysqlError};
 use crate::logger::Logger;
-use crate::natives::query::parse_variadic_params;
 use crate::plugin::MysqlPlugin;
-use crate::query::CallbackInfo;
+use crate::query::Job;
 use crate::transaction::TxStep;
 
 impl MysqlPlugin {
@@ -76,7 +75,7 @@ impl MysqlPlugin {
     /// transaction. The callback receives the cache of the last step; a failure
     /// rolls everything back and fires `OnQueryError`.
     #[native(name = "mysql_transaction_execute", raw)]
-    pub fn mysql_transaction_execute(&mut self, _amx: &Amx, mut args: Args) -> bool {
+    pub fn mysql_transaction_execute(&mut self, amx: &Amx, mut args: Args) -> bool {
         let Some(tx_id) = args.next_arg::<i32>() else {
             return false;
         };
@@ -114,16 +113,7 @@ impl MysqlPlugin {
             return self.reject_sync("mysql_transaction_execute", conn_id);
         }
 
-        let callback_info = if callback.is_empty() {
-            None
-        } else {
-            let params = parse_variadic_params(&mut args, &format, 3);
-            Some(CallbackInfo {
-                name: callback,
-                format,
-                params,
-            })
-        };
+        let callback = crate::callback::capture(amx, &mut args, callback, &format, 3);
 
         // Ownership moves to the worker; the handle is consumed by execution so
         // a transaction cannot be accidentally run twice.
@@ -131,7 +121,6 @@ impl MysqlPlugin {
             return false;
         };
 
-        self.queries
-            .submit_transaction(pool, tx.steps, callback_info, conn_id)
+        self.queue_ordered(conn_id, pool, Job::Transaction(tx.steps), callback)
     }
 }

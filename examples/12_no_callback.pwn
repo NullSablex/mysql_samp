@@ -11,9 +11,9 @@
 //
 // A failure is NOT silenced - it still reaches OnQueryError.
 //
-// Careful with ordering: queries submitted one after the other run
-// CONCURRENTLY, each on its own connection. See 13 below for what to use when
-// one statement depends on another.
+// Ordering: mysql_query statements on the same connection run one after the
+// other, in submission order. mysql_pquery ones run concurrently. See 13 below
+// for when a file or a transaction fits better.
 
 #include <a_samp>
 #include <mysql_samp>

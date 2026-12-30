@@ -34,26 +34,29 @@ native bool:mysql_query(connId, const query[], const callback[] = "", const form
 | `format` | string | One char per variadic parameter (`d`/`i` = int, `f` = float, `s` = string) |
 | `...` | variadic | Values forwarded to the callback in the order they appear |
 
-**Returns:** `true` if the query was queued, `false` if `connId` is unknown or the submission itself failed — the server refusing a new worker thread, which only happens under a burst of thousands in a single tick. A refused submission fires `OnQueryError` with `errorid` `0`, so a FIFO chain never waits on a callback that is not coming.
+**Returns:** `true` if the query was queued, `false` if `connId` is unknown or the submission was refused — the connection's queue is full (16 384 waiting statements) or the process could not start the query threads. A refused submission fires `OnQueryError` with `errorid` `0`, so a FIFO chain never waits on a callback that is not coming.
 
-**Ordering guarantee — read this one carefully.** What is ordered is the **delivery of callbacks**, in submission order, even when the underlying queries finish out of order. A slow query holds back the dispatch of later callbacks until it completes.
-
-**Execution is not ordered.** Each query gets its own worker thread and its own pool connection the moment you submit it, so they run *at the same time* on the server. Two statements where the second depends on the first will race:
+**Ordering guarantee.** Statements sent with `mysql_query` to the same connection **run in submission order**, one at a time, and their callbacks arrive in the same order. Each connection has its own serial queue; the queues share a pool of 8 worker threads, so a slow statement on one connection never holds back another connection. A statement that depends on the one before it is safe:
 
 ```pawn
-// BROKEN: these run concurrently. The INSERT usually fails with
-// "Table 'x' doesn't exist" because the CREATE has not finished yet.
+// Fine: the INSERT runs only after the CREATE has finished.
 mysql_query(g_mysql, "CREATE TABLE x (id INT)");
 mysql_query(g_mysql, "INSERT INTO x (id) VALUES (1)");
 ```
 
-When one statement depends on another, pick the tool that actually serialises them:
+The same queue serves [`mysql_query_file`](#running-a-sql-file), [`mysql_stmt_execute`](#prepared-statements), [transactions](#transactions) and the [ORM](orm.md), so mixing them on one connection keeps the order. Order is per connection: two connection ids are two independent queues. `mysql_pquery` skips the queue entirely.
+
+Each connection holds at most 16 384 statements waiting; past that the submission is refused (`false` plus `OnQueryError` with `errorid` `0`) instead of the queue growing without bound.
+
+**Which script gets the callback.** The callback runs in the script that made the call — a filterscript's query answers the filterscript, even when the gamemode has a public with the same name. If that script is unloaded first (a `gmx`, an `unloadfs`), the result is dropped: it never reaches the script loaded in its place. An error raised inside the callback is written to the log with the callback's name.
+
+When the work is more than a sequence, these still fit better:
 
 | What you need | Use |
 |---|---|
-| Schema setup, migrations, any `.sql` script | [`mysql_query_file`](#running-a-sql-file) — statements run in order, on one connection |
-| Writes that depend on each other | [`mysql_transaction_*`](#transactions) — one connection, in order, all-or-nothing |
-| A read that depends on a write | The callback of the write |
+| Schema setup, migrations, any `.sql` script | [`mysql_query_file`](#running-a-sql-file) — one call, statements in order, on one connection |
+| Writes that must succeed or fail together | [`mysql_transaction_*`](#transactions) — one connection, in order, all-or-nothing |
+| A read whose result decides the next statement | The callback of the read |
 
 ```pawn
 mysql_query(g_mysql, "SELECT * FROM players WHERE level > 5", "OnHighLevelPlayers");
@@ -128,9 +131,9 @@ same scope that asked for it.
 
 Only when nobody is online to feel it, and the alternative is worse:
 
-- **Schema and migrations at start-up.** The strongest case, because each
-  statement depends on the previous one having finished, and threaded calls run
-  concurrently:
+- **Schema and migrations at start-up.** The strongest case, because the
+  next line of the gamemode needs the tables, and a threaded call only
+  guarantees them inside its callback:
 
   ```pawn
   public OnGameModeInit()
@@ -197,13 +200,13 @@ mysql_pquery(g_mysql, "SELECT * FROM rewards WHERE id = 1", "OnRewards");
 
 | Concern | `mysql_query` | `mysql_pquery` |
 |---|---|---|
-| Threading | One worker thread per query | One worker thread per query |
-| Callback order | FIFO (submission order) | First done, first dispatched |
-| Execution order | **Not ordered** — concurrent | **Not ordered** — concurrent |
-| Typical use | Reads whose callbacks must arrive in order | UPDATE/INSERT and independent reads |
-| Reordering cost | Yes — results buffer until the next sequence is available | None |
+| Threading | Serial queue per connection over 8 shared threads | Pool of 32 shared threads |
+| Callback order | Submission order (per connection) | First done, first dispatched |
+| Execution order | **Ordered** — one statement at a time per connection | **Not ordered** — concurrent |
+| Typical use | Statements that depend on each other; reads whose callbacks must arrive in order | Independent UPDATE/INSERT and reads |
+| Cost | A slow statement delays the later ones on the same connection | None |
 
-Both natives create one OS thread per query — the cost of a thread spawn is roughly the cost of one TCP round-trip, well below the cost of a real MySQL query.
+Neither native creates a thread per query: both reuse a fixed set of threads started with the plugin, each with a 256 KiB stack, so a burst of queries cannot exhaust the 32-bit server's address space.
 
 ## mysql_tick — backwards compatibility
 
@@ -265,7 +268,7 @@ mysql_format(g_mysql, query, sizeof(query),
 native bool:mysql_escape_string(const src[], dest[], max_len = sizeof(dest), connId = 0);
 ```
 
-Returns `true` on success, `false` only if writing into `dest` fails.
+Returns `true` on success, `false` if `dest` is too small for the escaped text — `dest` is then left untouched. Unlike the other natives that write into a buffer, this one never truncates: an escaped value cut short can end in a lone backslash, which would escape the closing quote of the query.
 
 `connId` selects the escaping rules, which depend on the server's `sql_mode`. **Pass the real connection.** The parameter is optional purely so older code keeps compiling; the default assumes standard MySQL rules, which are wrong — and unsafe — on a server running `NO_BACKSLASH_ESCAPES`. See [Security](security.md#escape-rules).
 

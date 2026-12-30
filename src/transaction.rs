@@ -11,10 +11,9 @@
 //! thread: `START TRANSACTION`, every step, `COMMIT`. Any failing step rolls
 //! the whole thing back. Nothing is held between ticks and nothing can leak.
 
-use std::collections::HashMap;
-
 use mysql::Value;
 use samp::amx::AmxIdent;
+use samp::handles::HandleMap;
 
 /// Upper bound on steps in a single transaction — a sanity ceiling against a
 /// runaway loop in Pawn, not a MySQL limit.
@@ -29,42 +28,37 @@ pub struct TxStep {
 
 pub struct Transaction {
     pub conn_id: i32,
-    /// AMX that created the batch, so an unloaded script does not leave its
-    /// half-built transactions behind.
-    pub amx_ident: AmxIdent,
     pub steps: Vec<TxStep>,
 }
 
 pub struct TransactionManager {
-    transactions: HashMap<i32, Transaction>,
-    next_id: i32,
+    /// Owned by the script that created each batch, so an unloaded script
+    /// does not leave its half-built transactions behind.
+    transactions: HandleMap<Transaction>,
 }
 
 impl TransactionManager {
     pub fn new() -> Self {
         Self {
-            transactions: HashMap::new(),
-            next_id: 1,
+            transactions: HandleMap::new(),
         }
     }
 
     pub fn create(&mut self, conn_id: i32, amx_ident: AmxIdent) -> i32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.transactions.insert(
-            id,
-            Transaction {
-                conn_id,
+        self.transactions
+            .insert_for(
                 amx_ident,
-                steps: Vec::new(),
-            },
-        );
-        id
+                Transaction {
+                    conn_id,
+                    steps: Vec::new(),
+                },
+            )
+            .unwrap_or(0)
     }
 
     /// Drops every transaction owned by an unloaded AMX.
     pub fn destroy_by_amx(&mut self, ident: AmxIdent) {
-        self.transactions.retain(|_, tx| tx.amx_ident != ident);
+        self.transactions.remove_owned_by(ident);
     }
 
     /// Drops every transaction bound to a closed connection.
@@ -73,21 +67,21 @@ impl TransactionManager {
     }
 
     pub fn get(&self, id: i32) -> Option<&Transaction> {
-        self.transactions.get(&id)
+        self.transactions.get(id)
     }
 
     pub fn destroy(&mut self, id: i32) -> bool {
-        self.transactions.remove(&id).is_some()
+        self.transactions.remove(id).is_some()
     }
 
     /// Removes and returns a transaction. Execution consumes the handle so the
     /// same batch cannot be submitted twice by mistake.
     pub fn take(&mut self, id: i32) -> Option<Transaction> {
-        self.transactions.remove(&id)
+        self.transactions.remove(id)
     }
 
     pub fn add_step(&mut self, id: i32, step: TxStep) -> bool {
-        let Some(tx) = self.transactions.get_mut(&id) else {
+        let Some(tx) = self.transactions.get_mut(id) else {
             return false;
         };
         if tx.steps.len() >= MAX_TX_STEPS {

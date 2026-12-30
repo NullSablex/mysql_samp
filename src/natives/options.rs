@@ -6,8 +6,9 @@ use crate::plugin::MysqlPlugin;
 
 impl MysqlPlugin {
     #[native(name = "mysql_options_new")]
-    pub fn mysql_options_new(&mut self, _amx: &Amx) -> i32 {
-        self.options.create()
+    pub fn mysql_options_new(&mut self, amx: &Amx) -> i32 {
+        use samp::amx::AmxExt;
+        self.options.create(amx.ident())
     }
 
     #[native(name = "mysql_options_set_int")]
