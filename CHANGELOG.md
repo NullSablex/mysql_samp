@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/). Versioning follows [Semantic Versioning](https://semver.org/). Older entries live under [`changelog/`](changelog/).
 
-## [1.5.0] — 2026/12/29
+## [1.5.0] — 2026/12/30
 
 The query pipeline moves onto rust-samp's worker pools, callbacks and handle maps. No native was added, removed or renamed, but `mysql_query` now really runs in order, and several calls that could freeze the server now have a limit. Read **Changed** before upgrading: a few behaviours a gamemode may rely on are different.
 

@@ -44,7 +44,7 @@ Coverage of the MySQL R41-4 (BlueG / maddinat0r) Pawn API by **mysql_samp**. Sou
 
 | Feature | R41-4 | mysql_samp | Notes |
 |---|---|---|---|
-| `mysql_query` | Yes (sync) | Yes (non-blocking, FIFO) | Always threaded — replaces `tquery` |
+| `mysql_query` | Yes (sync) | Yes (non-blocking, FIFO per connection) | Threaded by default — replaces `tquery`; `MYSQL_SYNC` makes one call blocking |
 | `mysql_tquery` | Yes | — | Subsumed by `mysql_query` (which is already non-blocking) |
 | `mysql_pquery` | Yes | Yes | Parallel, no ordering guarantee |
 | `mysql_query_file` | Yes | Yes | Non-blocking by default, or blocking with `MYSQL_SYNC`. Not transactional — see the note in [Queries](docs/queries.md) |
@@ -139,7 +139,7 @@ Coverage of the MySQL R41-4 (BlueG / maddinat0r) Pawn API by **mysql_samp**. Sou
 | Feature | Notes |
 |---|---|
 | Zero external runtime dependencies | No `libmysqlclient`, no OpenSSL — `mysql` crate with `default-rust` + `rustls-tls-ring` |
-| `MYSQL_OPT_CONNECT_TIMEOUT` | Configurable TCP connect timeout |
+| `MYSQL_OPT_CONNECT_TIMEOUT` | Configurable TCP connect timeout (10 s by default) |
 | `MYSQL_SAMP_VERSION` in the include | Version constant available to Pawn for introspection |
 | Prepared statements | `mysql_stmt_*` — values bound server-side over the binary protocol, immune to injection |
 | Transactions | `mysql_transaction_*` — atomic batch, rolls back on any failing step |
